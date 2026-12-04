@@ -1,0 +1,2779 @@
+--[[
+    FYT HUB  |  Clan + Live FYT (endurance chat battle) tracker
+    Single-file Roblox client script for mobile and desktop executors.
+    Interface styled after Novoline (glass panels, soft buttons, white selected pills).
+
+    DATABASE
+      Uses the Firebase Realtime Database set in CONFIG.FIREBASE_URL below.
+
+      Mode A - OPEN (default here): FIREBASE_API_KEY is left empty, so the script talks to the
+        database without signing in. Your database rules must allow read/write for this to work.
+        Anyone who runs the script (or knows the URL) can then write to the database.
+
+      Mode B - SIGNED IN (safer): enable Authentication > Sign-in method > "Anonymous", paste the
+        project's Web API Key into FIREBASE_API_KEY, and publish rules that check auth.uid.
+        No database secret is ever placed in this file.
+
+    CONFIG.ROOT (optional) keeps everything under one node, e.g. "fythub", so it cannot mix with
+    other data already stored in the same database. Leave it "" to use the database root.
+
+    Set FIREBASE_URL to the "YOUR-PROJECT" placeholder to run in OFFLINE PREVIEW mode with demo data.
+    This script never sends chat messages. It only reads and counts them.
+]]
+
+---------------------------------------------------------------- CONFIG
+local CONFIG = {
+    FIREBASE_URL     = "https://knownsclanleaderboard-default-rtdb.asia-southeast1.firebasedatabase.app",
+    FIREBASE_API_KEY = "",     -- empty = open database mode (no sign-in); paste the Web API Key for anonymous auth
+    ROOT             = "",     -- optional sub-node for all data, e.g. "fythub"
+    SCRIPT_URL       = "",     -- optional raw URL of this file: re-runs it after a server hop
+    BANNER_URL       = "https://raw.githubusercontent.com/thedevilondiscord/Bangersss/e5989f9a9009e5ee034a60c04601936bfd1f4a07/",
+
+    POLL             = 5,      -- seconds between live FYT refreshes
+    SLOW_POLL        = 25,     -- seconds between clan / history refreshes
+    HEARTBEAT        = 10,
+    BEAT_STALE       = 35,     -- a heartbeat older than this is dead
+    SPAM_WINDOW      = 60,     -- "Actively Spamming"
+    AFK_AFTER        = 300,    -- "AFK / Dropped"
+    GRACE            = 300,    -- reconnect / wake-up countdown
+    SETTLE           = 60,     -- no countdown right after a start or resume
+    MIGRATION_LIMIT  = 1800,   -- paused longer than this = Draw
+    PROPOSAL_TTL     = 300,
+    PROPOSAL_COOLDOWN= 900,
+    CLASH_COUNT      = 15,
+    VOTE_RATIO       = 0.6,
+    WAR_MIN_LEAD     = 600,    -- a scheduled fight must be at least 10 minutes ahead
+    WAR_MAX_AHEAD    = 168,    -- ...and at most this many hours ahead (7 days)
+    WAR_MAX_ADJUST   = 4,      -- the challenged clan may move the time by up to +/- this many hours
+    WAR_GRACE        = 10800,  -- a fight entry disappears this long after its time
+    PRESENCE_TTL     = 60,     -- a player counts as "in that server" if seen within this many seconds
+    RP_PER_HOUR      = 20,     -- rank points per hour the CLAN ITSELF has spent in FYTs (counted once, not per member)
+    RP_PER_MEMBER    = 15,     -- rank points per current member
+}
+
+---------------------------------------------------------------- SERVICES
+local Players         = game:GetService("Players")
+local HttpService     = game:GetService("HttpService")
+local TextChatService = game:GetService("TextChatService")
+local Replicated      = game:GetService("ReplicatedStorage")
+local UserInput       = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+
+local LP     = Players.LocalPlayer
+local ME     = tostring(LP.UserId)
+local JOB    = game.JobId ~= "" and game.JobId or "studio"
+local ENV    = (getgenv and getgenv()) or _G
+if ENV.FYTHub and ENV.FYTHub.destroy then pcall(ENV.FYTHub.destroy) end
+
+local App    = { alive = true, conns = {} }
+local State  = {
+    clans = {}, fyts = {}, history = {}, challenges = {}, invites = {}, stats = {},
+    player = {}, myClanId = nil, tab = "My Clan", sort = "W", dirty = true,
+    form = { name = "", tag = "", color = "F5F5F5", mode = "Open" },
+    seen = {}, bots = {}, retryFull = true, status = "Starting...", readOnly = false,
+}
+local Util, Net, Auth, DB, Clan, Fyt, Chat, UI, Tabs = {}, {}, {}, {}, {}, {}, {}, {}, {}
+local War = {}
+
+local function connect(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(App.conns, c)
+    return c
+end
+
+---------------------------------------------------------------- UTIL
+Util.offset = 0
+function Util.now() -- server-corrected unix seconds
+    return DateTime.now().UnixTimestampMillis / 1000 + Util.offset
+end
+function Util.count(t) local n = 0 for _ in pairs(t or {}) do n = n + 1 end return n end
+function Util.trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+function Util.newId(prefix)
+    return prefix .. "_" .. HttpService:GenerateGUID(false):gsub("%-", ""):sub(1, 16)
+end
+function Util.nameKey(s)
+    return (Util.trim(s):lower():gsub("[^%w]", ""))
+end
+function Util.duration(sec)
+    sec = math.max(0, math.floor(sec or 0))
+    return string.format("%02dd %02dh %02dm", math.floor(sec / 86400),
+        math.floor(sec / 3600) % 24, math.floor(sec / 60) % 60)
+end
+function Util.clock(sec)
+    sec = math.max(0, math.floor(sec or 0))
+    return string.format("%d:%02d", math.floor(sec / 60), sec % 60)
+end
+function Util.hex(h)
+    h = tostring(h or ""):gsub("#", "")
+    if not h:match("^%x%x%x%x%x%x$") then h = "F5F5F5" end
+    return Color3.fromRGB(tonumber(h:sub(1, 2), 16), tonumber(h:sub(3, 4), 16), tonumber(h:sub(5, 6), 16))
+end
+function Util.sorted(t, less)
+    local out = {}
+    for k, v in pairs(t or {}) do table.insert(out, { id = k, v = v }) end
+    table.sort(out, less or function(a, b) return a.id < b.id end)
+    return out
+end
+function Util.present(userId) -- is this user in the current server?
+    return State.bots[userId] ~= nil or Players:GetPlayerByUserId(tonumber(userId) or 0) ~= nil
+end
+
+---------------------------------------------------------------- HTTP
+Net.request = (syn and syn.request) or (fluxus and fluxus.request) or (http and http.request)
+    or http_request or request
+
+function Net.send(method, url, body, contentType)
+    if not Net.request then return false, 0, "executor has no request() function" end
+    local ok, res = pcall(Net.request, {
+        Url = url, Method = method, Body = body,
+        Headers = { ["Content-Type"] = contentType or "application/json" },
+    })
+    if not ok or type(res) ~= "table" then return false, 0, tostring(res) end
+    local code = res.StatusCode or res.status_code or 0
+    return code >= 200 and code < 300, code, res.Body or res.body or ""
+end
+
+function Net.decode(text)
+    if text == nil or text == "" or text == "null" then return nil end
+    local ok, v = pcall(HttpService.JSONDecode, HttpService, text)
+    if ok then return v end
+    return nil
+end
+
+---------------------------------------------------------------- ANONYMOUS AUTH
+Auth.file = "FYTHub_session_" .. ME .. ".json"
+
+function Auth.configured()
+    return not CONFIG.FIREBASE_URL:find("YOUR%-PROJECT")
+end
+
+-- No Web API key: talk to the database without signing in (needs open rules).
+function Auth.open()
+    return CONFIG.FIREBASE_API_KEY == "" or CONFIG.FIREBASE_API_KEY == "YOUR_WEB_API_KEY"
+end
+
+function Auth.load()
+    if not (isfile and readfile) then return nil end
+    local ok, data = pcall(function()
+        if isfile(Auth.file) then return Net.decode(readfile(Auth.file)) end
+    end)
+    if ok and data and data.key == CONFIG.FIREBASE_API_KEY then return data end
+    return nil
+end
+
+function Auth.save()
+    if writefile then
+        pcall(writefile, Auth.file, HttpService:JSONEncode({
+            refresh = Auth.refreshToken, uid = Auth.uid, key = CONFIG.FIREBASE_API_KEY }))
+    end
+end
+
+function Auth.refresh()
+    local ok, code, body = Net.send("POST",
+        "https://securetoken.googleapis.com/v1/token?key=" .. CONFIG.FIREBASE_API_KEY,
+        "grant_type=refresh_token&refresh_token=" .. HttpService:UrlEncode(Auth.refreshToken),
+        "application/x-www-form-urlencoded")
+    local d = ok and Net.decode(body)
+    if not d then return false, code end
+    Auth.token, Auth.refreshToken, Auth.uid = d.id_token, d.refresh_token, d.user_id
+    Auth.expires = os.time() + tonumber(d.expires_in or 3600)
+    Auth.save()
+    return true
+end
+
+function Auth.signUp()
+    local ok, code, body = Net.send("POST",
+        "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=" .. CONFIG.FIREBASE_API_KEY,
+        HttpService:JSONEncode({ returnSecureToken = true }))
+    local d = Net.decode(body)
+    if not ok or not d or not d.idToken then
+        local why = d and d.error and d.error.message or ("HTTP " .. tostring(code))
+        return false, "anonymous sign-in failed: " .. tostring(why)
+    end
+    Auth.token, Auth.refreshToken, Auth.uid = d.idToken, d.refreshToken, d.localId
+    Auth.expires = os.time() + tonumber(d.expiresIn or 3600)
+    Auth.save()
+    return true
+end
+
+function Auth.signIn()
+    if Auth.open() then
+        Auth.uid, Auth.token = "open_" .. ME, nil
+        return true
+    end
+    local saved = Auth.load()
+    if saved then
+        Auth.refreshToken = saved.refresh
+        local ok, code = Auth.refresh()
+        if ok then return true end
+        -- Only abandon the saved identity if Google rejected it. A network blip must not.
+        if code ~= 400 then return false, "could not refresh session (HTTP " .. tostring(code) .. ")" end
+    end
+    return Auth.signUp()
+end
+
+function Auth.ensure()
+    if Auth.open() then return end
+    if os.time() > (Auth.expires or 0) - 300 then Auth.refresh() end
+end
+
+---------------------------------------------------------------- DATABASE (live REST or in-memory mock)
+DB.mock, DB.tree = true, {}
+
+local function parts(path)
+    local p = {}
+    for s in path:gmatch("[^/]+") do table.insert(p, s) end
+    return p
+end
+local function copy(v)
+    if type(v) ~= "table" then return v end
+    local t = {}
+    for k, x in pairs(v) do t[k] = copy(x) end
+    return t
+end
+local function resolve(v)
+    if type(v) ~= "table" then return v end
+    if v[".sv"] then return math.floor(Util.now() * 1000) end
+    local t = {}
+    for k, x in pairs(v) do t[k] = resolve(x) end
+    return t
+end
+function DB.mockSet(path, value)
+    local p, node = parts(path), DB.tree
+    for i = 1, #p - 1 do
+        if type(node[p[i]]) ~= "table" then
+            if value == nil then return end
+            node[p[i]] = {}
+        end
+        node = node[p[i]]
+    end
+    node[p[#p]] = resolve(copy(value))
+end
+
+function DB.call(method, path, value, retried)
+    if DB.mock then
+        if method == "GET" then
+            local node = DB.tree
+            for _, k in ipairs(parts(path)) do node = type(node) == "table" and node[k] or nil end
+            return true, copy(node)
+        elseif method == "PUT" then DB.mockSet(path, value)
+        elseif method == "PATCH" then
+            for k, v in pairs(value) do DB.mockSet(path .. "/" .. k, v) end
+        else DB.mockSet(path, nil) end
+        State.dirty = true
+        return true, copy(value)
+    end
+    Auth.ensure()
+    local full = path
+    if CONFIG.ROOT ~= "" then full = CONFIG.ROOT .. (path ~= "" and ("/" .. path) or "") end
+    local url = CONFIG.FIREBASE_URL:gsub("/+$", "") .. "/" .. full .. ".json"
+    if Auth.token then url = url .. "?auth=" .. Auth.token end
+    local body = nil
+    if value ~= nil then body = HttpService:JSONEncode(value) end
+    local ok, code, text = Net.send(method, url, body)
+    if code == 401 and not retried then
+        local d = Net.decode(text)
+        if d and tostring(d.error):find("expired") and Auth.refresh() then
+            return DB.call(method, path, value, true)
+        end
+    end
+    if not ok then
+        DB.lastCode, DB.lastBody = code, tostring(text)
+        State.status = "DB " .. method .. " /" .. path .. " failed (" .. tostring(code) .. ")"
+        warn("[FYTHub] " .. State.status .. " " .. tostring(text))
+        return false, nil
+    end
+    return true, Net.decode(text)
+end
+function DB.get(p) return DB.call("GET", p) end
+function DB.put(p, v) return (DB.call("PUT", p, v)) end
+function DB.patch(p, v) return (DB.call("PATCH", p, v)) end
+function DB.del(p) return (DB.call("DELETE", p)) end
+
+-- Claim this Roblox id for this anonymous identity (first claim wins, enforced by rules).
+function DB.register()
+    local ok, rec = DB.get("players/" .. ME)
+    if not ok then
+        local c, b = DB.lastCode or 0, tostring(DB.lastBody or ""):sub(1, 80)
+        if not Net.request then
+            return false, "your executor has no request() function - it cannot reach the database"
+        elseif c == 401 or c == 403 then
+            return false, "database refused access (HTTP " .. c .. "): publish rules that allow read/write"
+        elseif c == 404 then
+            return false, "database URL not found (HTTP 404): check FIREBASE_URL"
+        elseif c == 0 then
+            return false, "no network answer (" .. b .. "): executor blocked the request or no internet"
+        end
+        return false, "database error HTTP " .. c .. " " .. b
+    end
+    if rec and rec.ownerUid ~= Auth.uid then
+        State.readOnly = true
+        return true, "this Roblox account is linked to another sign-in (read-only). Ask the database owner to delete /players/" .. ME
+    end
+    if not rec then
+        if not DB.put("players/" .. ME, { ownerUid = Auth.uid, name = LP.Name, spam = 0 }) then
+            return false, "could not create player record"
+        end
+    end
+    local okMap, map = DB.get("uid_map/" .. Auth.uid)
+    if okMap and not map and not DB.put("uid_map/" .. Auth.uid, ME) then
+        return false, "could not link identity"
+    end
+    local okT, t = DB.call("PUT", "server_time/" .. Auth.uid, { [".sv"] = "timestamp" })
+    if okT and type(t) == "number" then
+        Util.offset = t / 1000 - DateTime.now().UnixTimestampMillis / 1000
+    end
+    return true
+end
+
+---------------------------------------------------------------- CLANS, ROLES, PERMISSIONS
+Clan.PERMS = { "CanInvite", "CanKick", "CanStartFYT", "CanProposeCompromise", "CanAssignRoles" }
+
+---------------------------------------------------------------- CLAN AGE + RANK
+-- Age tier: how long the clan has existed. Edit days/names freely.
+Clan.AGE = {
+    { name = "NEW GEN", days = 14,       color = "5AFFB4" },   -- first 2 weeks
+    { name = "Noobie",  days = 30,       color = "9BE15D" },
+    { name = "Rising",  days = 60,       color = "5AB4FF" },
+    { name = "Veteran", days = 120,      color = "C07CFF" },
+    { name = "Legacy",  days = 180,      color = "FF8C42" },
+    { name = "OG",      days = math.huge, color = "FFD25A" },  -- older than 6 months
+}
+-- Rank tier (Free Fire / BGMI style): min rank points, number of divisions (III-II-I), colour.
+Clan.RANKS = {
+    { name = "Bronze",    min = 0,    div = 3, color = "CD7F32" },
+    { name = "Silver",    min = 150,  div = 3, color = "C8C8D0" },
+    { name = "Gold",      min = 400,  div = 3, color = "FFD25A" },
+    { name = "Platinum",  min = 800,  div = 3, color = "4DE8D0" },
+    { name = "Diamond",   min = 1500, div = 3, color = "5AB4FF" },
+    { name = "Crown",     min = 2500, div = 1, color = "C07CFF" },
+    { name = "Ace",       min = 4000, div = 1, color = "FF6464" },
+    { name = "Conqueror", min = 6000, div = 1, color = "FF8C42" },
+}
+local ROMAN = { "I", "II", "III" }
+
+function Clan.age(c)
+    local days = math.max(0, (Util.now() - (c and c.created or Util.now())) / 86400)
+    for _, t in ipairs(Clan.AGE) do
+        if days < t.days then return t, days end
+    end
+    return Clan.AGE[#Clan.AGE], days
+end
+
+function Clan.rankOf(rp)
+    local idx = 1
+    for i, r in ipairs(Clan.RANKS) do if rp >= r.min then idx = i end end
+    local r, nextR = Clan.RANKS[idx], Clan.RANKS[idx + 1]
+    local label, nextAt, nextName = r.name, nil, nil
+    if nextR then
+        local step = (nextR.min - r.min) / r.div
+        local d = math.min(r.div - 1, math.floor((rp - r.min) / step))
+        if r.div > 1 then label = r.name .. " " .. ROMAN[r.div - d] end
+        local toNext = (d + 1 < r.div) and (r.min + step * (d + 1)) or nextR.min
+        nextAt = math.ceil(toNext)
+        nextName = (d + 1 < r.div) and (r.name .. " " .. ROMAN[r.div - d - 1]) or
+            (nextR.name .. (nextR.div > 1 and (" " .. ROMAN[nextR.div]) or ""))
+    end
+    return { label = label, color = r.color, rp = rp, nextAt = nextAt, nextName = nextName }
+end
+
+local function rich(hex, text) return '<font color="#' .. hex .. '"><b>' .. text .. '</b></font>' end
+function Clan.tagline(id, c) -- "OG  •  Gold II" with colours
+    local a, s = Clan.age(c), State.stats[id]
+    local out = rich(a.color, a.name)
+    if s and s.rank then out = out .. "  •  " .. rich(s.rank.color, s.rank.label) end
+    return out
+end
+function Clan.progress(id) -- "RP 520  →  Silver I at 600  •  FYT time 1d 02h 10m"
+    local s = State.stats[id]
+    if not s or not s.rank then return "" end
+    local nxt = s.rank.nextAt and string.format("  →  %s at %d", s.rank.nextName, s.rank.nextAt) or "  (max rank)"
+    return string.format("Rank points %d%s\nClan FYT time %s  •  %d members", s.rp, nxt, Util.duration(s.secs),
+        Util.count(State.clans[id] and State.clans[id].members))
+end
+
+---------------------------------------------------------------- BANNERS (unlocked by wins + clan FYT hours)
+Clan.BANNERS = {
+    { id = "fresh", name = "Fresh Ink", wins = 0, hours = 0, file = "pinterest-image-272749321180882285.jpg",
+      colors = { {52,52,60}, {96,96,110}, {52,52,60} } },
+    { id = "firstblood", name = "First Blood", wins = 1, hours = 0, file = "alexandrea-apphrodiety-twitter-in-2022-t-272749321180882290.jpg",
+      colors = { {120,10,20}, {226,44,54}, {120,10,20} } },
+    { id = "roses", name = "White Roses", wins = 0, hours = 1, file = "pinterest-image-272749321180882282.jpg",
+      colors = { {98,104,86}, {126,130,109}, {149,149,129}, {98,104,86} } },
+    { id = "dusk", name = "Dusk Signal", wins = 2, hours = 0, file = "pinterest-image-272749321180882336.jpg",
+      colors = { {62,52,53}, {81,59,61}, {60,46,46}, {62,52,53} } },
+    { id = "nightdrive", name = "Night Drive", wins = 3, hours = 0, file = "discord-twitter-banner-272749321180882284.jpg",
+      colors = { {67,61,46}, {31,29,23}, {86,76,58}, {67,61,46} } },
+    { id = "brawlers", name = "Street Brawlers", wins = 5, hours = 0, file = "pinterest-image-272749321180882292.jpg",
+      colors = { {200,90,20}, {250,166,44}, {200,90,20} } },
+    { id = "owls", name = "Night Owls", wins = 0, hours = 3, file = "pinterest-image-272749321180882316.png",
+      colors = { {20,24,70}, {74,94,204}, {20,24,70} } },
+    { id = "sunflower", name = "Sunflower Field", wins = 0, hours = 6, file = "pinterest-image-272749321180882221.png",
+      colors = { {181,175,141}, {188,170,121}, {126,112,62}, {181,175,141} } },
+    { id = "monobloom", name = "Monochrome Bloom", wins = 8, hours = 0, file = "pinterest-image-272749321180882280.jpg",
+      colors = { {65,66,67}, {91,92,93}, {104,105,105}, {65,66,67} } },
+    { id = "violet", name = "Violet Sunset", wins = 10, hours = 0, file = "create-captivating-visuals-with-this-dre-272749321180882279.jpg",
+      colors = { {156,89,149}, {127,77,145}, {86,59,120}, {156,89,149} } },
+    { id = "warband", name = "Warband", wins = 15, hours = 0, file = "pinterest-image-272749321180882295.jpg",
+      colors = { {20,110,190}, {60,190,230}, {20,110,190} } },
+    { id = "marathon", name = "Marathoners", wins = 0, hours = 12, file = "pinterest-image-272749321180882312.jpg",
+      colors = { {10,120,110}, {60,220,190}, {10,120,110} } },
+    { id = "rosetide", name = "Rose Tide", wins = 20, hours = 0, file = "aesthetic-aes-tumblr-photo-art-grunge-pi-272749321180882275.jpg",
+      colors = { {50,26,29}, {89,91,93}, {89,134,134}, {50,26,29} } },
+    { id = "spiritpond", name = "Spirit Pond", wins = 0, hours = 24, file = "pinterest-image-272749321180882299.jpg",
+      colors = { {26,64,52}, {62,130,106}, {9,34,28}, {26,64,52} } },
+    { id = "dominators", name = "Dominators", wins = 30, hours = 0, file = "pinterest-image-272749321180882293.jpg",
+      colors = { {90,30,170}, {200,80,220}, {90,30,170} } },
+    { id = "petals", name = "Crimson Petals", wins = 0, hours = 36, file = "pinterest-image-272749321180882300.jpg",
+      colors = { {89,26,21}, {99,30,24}, {101,34,29}, {89,26,21} } },
+    { id = "bonestatic", name = "Bone Static", wins = 40, hours = 0, file = "pinterest-image-272749321180882310.jpg",
+      colors = { {42,41,45}, {28,27,30}, {43,43,46}, {42,41,45} } },
+    { id = "unbreakable", name = "Unbreakable", wins = 0, hours = 48, file = "pinterest-272749321180882351.jpg",
+      colors = { {60,70,80}, {170,190,210}, {60,70,80} } },
+    { id = "undisputed", name = "Undisputed", wins = 50, hours = 100, file = "pinterest-image-272749321180882196.jpg",
+      colors = { {20,20,24}, {214,172,40}, {20,20,24} } },
+    { id = "warlords", name = "Warlords", wins = 60, hours = 0, file = "pinterest-image-272749321180882188.jpg",
+      colors = { {190,20,60}, {255,112,40}, {190,20,60} } },
+    { id = "northstar", name = "North Star", wins = 0, hours = 72, file = "pinterest-image-272749321180882349.jpg",
+      colors = { {97,97,97}, {32,32,32}, {83,83,83}, {97,97,97} } },
+    { id = "unhinged", name = "Unhinged", wins = 75, hours = 0, file = "pinterest-image-272749321180882337.jpg",
+      colors = { {109,84,82}, {109,57,51}, {19,17,17}, {109,84,82} } },
+    { id = "endless", name = "Endless War", wins = 0, hours = 120, file = "pinterest-image-272749321180882323.jpg",
+      colors = { {120,20,120}, {255,70,170}, {120,20,120} } },
+    { id = "scripture", name = "Gothic Scripture", wins = 0, hours = 180, file = "banner-header-discord-272749321180882324.jpg",
+      colors = { {39,40,44}, {62,62,65}, {108,108,111}, {39,40,44} } },
+    { id = "legends", name = "Legends", wins = 100, hours = 0, file = "pinterest-image-272749321180882184.jpg",
+      colors = { {210,150,10}, {255,226,92}, {210,150,10} } },
+    { id = "blackgoat", name = "Black Goat", wins = 0, hours = 200, file = "pinterest-image-272749321180882320.jpg",
+      colors = { {95,95,95}, {73,73,73}, {29,29,29}, {95,95,95} } },
+    { id = "eternal", name = "Eternal Flame", wins = 0, hours = 300, file = "pinterest-image-272749321180882321.jpg",
+      colors = { {230,70,10}, {255,200,40}, {230,70,10} } },
+    { id = "immortal", name = "Immortal Crown", wins = 100, hours = 300, file = "pinterest-image-272749321180882288.jpg",
+      colors = { {40,10,90}, {240,60,200}, {40,220,230}, {40,10,90} } },
+}
+for _, b in ipairs(Clan.BANNERS) do
+    local keys, n = {}, #b.colors
+    for i, c in ipairs(b.colors) do
+        table.insert(keys, ColorSequenceKeypoint.new((i - 1) / (n - 1), Color3.fromRGB(c[1], c[2], c[3])))
+    end
+    b.seq = ColorSequence.new(keys)
+end
+
+function Clan.bannerStatus(id) -- list of { b, ok, wins, hrs }
+    local s = State.stats[id] or { W = 0, secs = 0 }
+    local out, hrs = {}, (s.secs or 0) / 3600
+    for _, b in ipairs(Clan.BANNERS) do
+        table.insert(out, { b = b, ok = s.W >= b.wins and hrs >= b.hours, wins = s.W, hrs = hrs })
+    end
+    return out
+end
+function Clan.bannerFor(id, c) -- equipped banner if it is really unlocked, else the best unlocked one
+    local list, best = Clan.bannerStatus(id), Clan.BANNERS[1]
+    for _, e in ipairs(list) do
+        if e.ok then best = e.b if c and c.banner == e.b.id then return e.b end end
+    end
+    return best
+end
+function Clan.setBanner(bid)
+    if not Clan.guard() then return end
+    local c, id = Clan.mine(), State.myClanId
+    if not c or not (Clan.isFounder(c) or Clan.can("CanAssignRoles")) then return UI.toast("Only leaders can change the banner", true) end
+    for _, e in ipairs(Clan.bannerStatus(id)) do
+        if e.b.id == bid and e.ok then
+            if DB.patch("clans/" .. id, { banner = bid }) then UI.toast("Banner equipped: " .. e.b.name) end
+            return App.refresh(true)
+        end
+    end
+    UI.toast("Banner is still locked", true)
+end
+
+function Clan.mine() return State.myClanId and State.clans[State.myClanId] end
+function Clan.isFounder(c, uid) return c ~= nil and c.founderId == (uid or ME) end
+function Clan.role(c, uid)
+    local m = c and c.members and c.members[uid]
+    if not m then return nil end
+    if c.founderId == uid then return { name = "Founder", color = "FFD25A", order = 1000 } end
+    return (c.roles and c.roles[m.role]) or { name = "Member", color = "BBBBBB", order = 0 }
+end
+function Clan.can(perm, c, uid)
+    c, uid = c or Clan.mine(), uid or ME
+    if not c or not (c.members and c.members[uid]) then return false end
+    if c.founderId == uid then return true end
+    local r = c.roles and c.roles[c.members[uid].role]
+    return r ~= nil and r.perms ~= nil and r.perms[perm] == true
+end
+function Clan.of(uid)
+    for id, c in pairs(State.clans) do
+        if c.members and c.members[uid] then return id, c end
+    end
+end
+function Clan.memberRecord(name, authUid)
+    return { name = name, uid = authUid or "mock", role = "member", joined = math.floor(Util.now()) }
+end
+function Clan.guard()
+    if State.readOnly then UI.toast("Read-only: account linked elsewhere", true) return false end
+    return true
+end
+
+function Clan.create(name, tag, color, mode)
+    if not Clan.guard() then return end
+    name, tag = Util.trim(name), Util.trim(tag):upper()
+    if State.myClanId then return UI.toast("You are already in a clan", true) end
+    if #name < 3 or #name > 24 or #Util.nameKey(name) < 3 then return UI.toast("Name: 3-24 characters", true) end
+    if not tag:match("^%w%w%w?%w?%w?$") then return UI.toast("Tag: 2-5 letters or numbers", true) end
+    local key = Util.nameKey(name)
+    local ok, taken = DB.get("clan_names/" .. key)
+    if not ok then return UI.toast("Database error", true) end
+    for _, c in pairs(State.clans) do
+        if Util.nameKey(c.name) == key then taken = true end
+        if c.tag == tag then return UI.toast("That tag is taken", true) end
+    end
+    if taken then return UI.toast("That clan name is taken", true) end
+    local id = Util.newId("c")
+    -- one atomic write: the name claim and the clan succeed or fail together
+    local made = DB.patch("", { ["clan_names/" .. key] = id, ["clans/" .. id] = {
+        nameKey = key, name = name, tag = tag, color = color, joinMode = mode,
+        founderId = ME, founderUid = Auth.uid or "mock", created = math.floor(Util.now()),
+        members = { [ME] = Clan.memberRecord(LP.Name, Auth.uid) },
+    } })
+    if not made then return UI.toast("Could not create clan", true) end
+    DB.patch("players/" .. ME, { clanId = id })
+    State.form.name, State.form.tag = "", ""
+    UI.toast("Clan created. You are the Founder.")
+    State.tab = "My Clan"
+    App.refresh(true)
+end
+
+function Clan.join(id)
+    if not Clan.guard() then return end
+    local c = State.clans[id]
+    if not c then return end
+    if State.myClanId then return UI.toast("Leave your current clan first", true) end
+    local invited = State.invites[id] ~= nil
+    if c.joinMode == "Open" or invited then
+        if DB.put("clans/" .. id .. "/members/" .. ME, Clan.memberRecord(LP.Name, Auth.uid)) then
+            DB.patch("players/" .. ME, { clanId = id })
+            DB.del("invites/" .. ME .. "/" .. id)
+            UI.toast(Fyt.ofClan(id) and "Joined. You count from the NEXT FYT (line-up locked)" or ("Joined " .. c.name))
+        end
+    elseif c.joinMode == "Application" then
+        if DB.put("clans/" .. id .. "/applications/" .. ME, { name = LP.Name, uid = Auth.uid or "mock" }) then
+            UI.toast("Application sent")
+        end
+    else
+        UI.toast("Invite-only clan", true)
+    end
+    App.refresh(true)
+end
+
+function Clan.leave()
+    local id, c = State.myClanId, Clan.mine()
+    if not c then return end
+    if Clan.isFounder(c) then return UI.toast("Transfer foundership or disband first", true) end
+    if DB.del("clans/" .. id .. "/members/" .. ME) then DB.del("players/" .. ME .. "/clanId") end
+    App.refresh(true)
+end
+
+function Clan.kick(uid)
+    if not Clan.can("CanKick") or uid == ME or Clan.isFounder(Clan.mine(), uid) then
+        return UI.toast("Not allowed", true)
+    end
+    DB.del("clans/" .. State.myClanId .. "/members/" .. uid)
+    App.refresh(true)
+end
+
+function Clan.assign(uid, roleId)
+    if not Clan.can("CanAssignRoles") or Clan.isFounder(Clan.mine(), uid) then
+        return UI.toast("Not allowed", true)
+    end
+    DB.patch("clans/" .. State.myClanId .. "/members/" .. uid, { role = roleId })
+    App.refresh(true)
+end
+
+function Clan.invite(uid, name)
+    if not Clan.can("CanInvite") then return UI.toast("Not allowed", true) end
+    local c = Clan.mine()
+    if DB.put("invites/" .. uid .. "/" .. State.myClanId, { name = c.name, tag = c.tag, by = LP.Name }) then
+        UI.toast("Invited " .. name .. " (they need this script running)")
+    end
+end
+
+function Clan.review(uid, accept)
+    if not Clan.can("CanInvite") then return UI.toast("Not allowed", true) end
+    local id, c = State.myClanId, Clan.mine()
+    local a = c.applications and c.applications[uid]
+    if not a then return end
+    if accept then
+        if not DB.put("clans/" .. id .. "/members/" .. uid, Clan.memberRecord(a.name, a.uid)) then
+            return UI.toast("Could not add (already in a clan?)", true)
+        end
+    end
+    DB.del("clans/" .. id .. "/applications/" .. uid)
+    App.refresh(true)
+end
+
+function Clan.saveRole(roleId, role)
+    if not Clan.isFounder(Clan.mine()) then return UI.toast("Founder only", true) end
+    role.name = Util.trim(role.name)
+    if #role.name < 1 or #role.name > 20 then return UI.toast("Role name: 1-20 characters", true) end
+    DB.put("clans/" .. State.myClanId .. "/roles/" .. (roleId or Util.newId("r")), role)
+    App.refresh(true)
+end
+
+function Clan.deleteRole(roleId)
+    local c = Clan.mine()
+    if not Clan.isFounder(c) then return end
+    for uid, m in pairs(c.members) do
+        if m.role == roleId then DB.patch("clans/" .. State.myClanId .. "/members/" .. uid, { role = "member" }) end
+    end
+    DB.del("clans/" .. State.myClanId .. "/roles/" .. roleId)
+    App.refresh(true)
+end
+
+function Clan.transfer(uid)
+    local c = Clan.mine()
+    if not Clan.isFounder(c) or uid == ME then return end
+    local m = c.members[uid]
+    if m and DB.patch("clans/" .. State.myClanId, { founderId = uid, founderUid = m.uid }) then
+        UI.toast("Foundership transferred to " .. m.name)
+    end
+    App.refresh(true)
+end
+
+function Clan.rename(name, tag)
+    local id, c = State.myClanId, Clan.mine()
+    if not Clan.isFounder(c) then return UI.toast("Founder only", true) end
+    if Fyt.ofClan(id) then return UI.toast("Locked during a FYT", true) end
+    name, tag = Util.trim(name), Util.trim(tag):upper()
+    if #name < 3 or #name > 24 or #Util.nameKey(name) < 3 or not tag:match("^%w%w%w?%w?%w?$") then
+        return UI.toast("Invalid name or tag", true)
+    end
+    for other, o in pairs(State.clans) do
+        if other ~= id and (o.tag == tag or Util.nameKey(o.name) == Util.nameKey(name)) then
+            return UI.toast("Name or tag taken", true)
+        end
+    end
+    local old, new = Util.nameKey(c.name), Util.nameKey(name)
+    local patch = { ["clans/" .. id .. "/name"] = name, ["clans/" .. id .. "/tag"] = tag }
+    if old ~= new then
+        patch["clans/" .. id .. "/nameKey"] = new
+        patch["clan_names/" .. new] = id
+    end
+    if not DB.patch("", patch) then return UI.toast("Name taken or not allowed", true) end
+    if old ~= new then DB.del("clan_names/" .. old) end
+    App.refresh(true)
+end
+
+function Clan.disband()
+    local id, c = State.myClanId, Clan.mine()
+    if not Clan.isFounder(c) then return end
+    if Fyt.ofClan(id) then return UI.toast("Finish the FYT first", true) end
+    local key = Util.nameKey(c.name)
+    if DB.del("clans/" .. id) then
+        DB.del("clan_names/" .. key)
+        DB.del("players/" .. ME .. "/clanId")
+    end
+    App.refresh(true)
+end
+
+-- Elo and records are replayed from write-once history, so nobody can simply type in a rating.
+function Clan.computeStats()
+    local stats = {}
+    local function get(id)
+        stats[id] = stats[id] or { elo = 1000, W = 0, L = 0, D = 0, C = 0, spam = 0, longest = 0, secs = 0, mvps = {} }
+        return stats[id]
+    end
+    for id in pairs(State.clans) do get(id) end
+    local ordered = Util.sorted(State.history, function(a, b) return (a.v.endedAt or 0) < (b.v.endedAt or 0) end)
+    for _, h in ipairs(ordered) do
+        local rec, delta = h.v, {}
+        for id, e in pairs(rec.clans or {}) do
+            local s = get(id)
+            s[e.result] = (s[e.result] or 0) + 1
+            s.spam = s.spam + (e.spam or 0)
+            s.longest = math.max(s.longest, rec.duration or 0)
+            s.secs = s.secs + (rec.duration or 0) -- the clan's own fighting time, once per FYT
+            delta[id] = 0
+            for other, o in pairs(rec.clans) do
+                local score
+                if e.result == "W" and o.result ~= "W" then score = 1
+                elseif o.result == "W" and e.result ~= "W" then score = 0
+                elseif e.result == o.result and e.result ~= "L" then score = 0.5 end
+                if other ~= id and score then
+                    local expected = 1 / (1 + 10 ^ ((get(other).elo - s.elo) / 400))
+                    local k = e.result == "C" and 16 or 32
+                    delta[id] = delta[id] + k * (score - expected)
+                end
+            end
+        end
+        for id, d in pairs(delta) do get(id).elo = math.floor(get(id).elo + d + 0.5) end
+        local m = rec.mvp
+        if m then
+            local list = get(m.clanId).mvps
+            list[m.userId] = list[m.userId] or { name = m.name, times = 0, best = 0 }
+            list[m.userId].times = list[m.userId].times + 1
+            list[m.userId].best = math.max(list[m.userId].best, m.n or 0)
+        end
+    end
+    for _, f in pairs(State.fyts) do -- live FYTs count too
+        for id in pairs(f.clans or {}) do
+            if stats[id] then stats[id].secs = stats[id].secs + Fyt.elapsed(f) end
+        end
+    end
+    for id, st in pairs(stats) do
+        local members = Util.count(State.clans[id] and State.clans[id].members)
+        st.rp = math.floor(st.secs / 3600 * CONFIG.RP_PER_HOUR) + members * CONFIG.RP_PER_MEMBER
+        st.rank = Clan.rankOf(st.rp)
+    end
+    State.stats = stats
+end
+
+---------------------------------------------------------------- FYT ENGINE
+Fyt.counts, Fyt.pending, Fyt.recent, Fyt.quiet = {}, {}, {}, {}
+
+function Fyt.ofClan(clanId)
+    for id, f in pairs(State.fyts) do
+        local c = f.clans and f.clans[clanId]
+        if c and not c.out then return id, f end
+    end
+end
+function Fyt.mine() if State.myClanId then return Fyt.ofClan(State.myClanId) end end
+function Fyt.onRoster(f, uid) local r = f.roster and f.roster[uid] return r and r.c end
+function Fyt.elapsed(f)
+    local base = f.banked or 0
+    if f.status == "ACTIVE" then base = base + Util.now() - (f.segmentStart or Util.now()) end
+    return base
+end
+function Fyt.standing(f)
+    local out = {}
+    for id, c in pairs(f.clans or {}) do if not c.out then table.insert(out, id) end end
+    table.sort(out)
+    return out
+end
+function Fyt.clanTotals(f, clanId)
+    local total, spamming = 0, 0
+    for uid, d in pairs(f.fighters or {}) do
+        if Fyt.onRoster(f, uid) == clanId then
+            total = total + (d.n or 0)
+            if Util.now() - (d.last or 0) <= CONFIG.SPAM_WINDOW then spamming = spamming + 1 end
+        end
+    end
+    return total, spamming
+end
+function Fyt.mvp(f)
+    local best
+    for uid, d in pairs(f.fighters or {}) do
+        local c = Fyt.onRoster(f, uid)
+        if c and (d.n or 0) > 0 and (not best or d.n > best.n) then
+            best = { userId = uid, name = f.roster[uid].n, n = d.n, clanId = c }
+        end
+    end
+    return best
+end
+function Fyt.status(lastMsg)
+    local age = Util.now() - (lastMsg or 0)
+    if age <= CONFIG.SPAM_WINDOW then return "● Actively Spamming", UI.C.green
+    elseif age < CONFIG.AFK_AFTER then return "● Slowing Down", UI.C.amber end
+    return "● AFK / Dropped", UI.C.red
+end
+function Fyt.lastBeat(f)
+    local t = f.segmentStart or 0
+    for _, b in pairs(f.beats or {}) do t = math.max(t, b.t or 0) end
+    return t
+end
+function Fyt.isKeeper(f) -- one referee per server: lowest user id with a live heartbeat here
+    if f.jobId ~= JOB or not Fyt.onRoster(f, ME) then return false end
+    for uid, b in pairs(f.beats or {}) do
+        if b.job == JOB and Util.now() - (b.t or 0) < CONFIG.BEAT_STALE and Util.present(uid)
+            and tonumber(uid) < tonumber(ME) then return false end
+    end
+    return true
+end
+
+function Fyt.snapshot(clanId, roster)
+    local c = State.clans[clanId]
+    for uid, m in pairs(c.members or {}) do roster[uid] = { c = clanId, n = m.name } end
+    return { name = c.name, tag = c.tag, color = c.color }
+end
+
+function Fyt.challenge(targetId, auto)
+    if not Clan.guard() then return end
+    local mine = State.myClanId
+    if not Clan.can("CanStartFYT") then return UI.toast("Your rank cannot start FYTs", true) end
+    local myFyt = Fyt.mine()
+    if Fyt.ofClan(targetId) then return UI.toast("They are already in a FYT", true) end
+    local key = myFyt or mine -- an active FYT means "bring a third clan in"
+    local c = State.clans[mine]
+    if DB.put("challenges/" .. targetId .. "/" .. key, {
+        from = mine, name = c.name, tag = c.tag, by = LP.Name, job = JOB,
+        fytId = myFyt, auto = auto == true, t = Util.now() }) then
+        UI.toast("Challenge sent")
+    end
+end
+
+function Fyt.accept(key, ch)
+    local mine = State.myClanId
+    App.refresh(false)
+    if not Clan.can("CanStartFYT") or not State.clans[ch.from] then return end
+    if Fyt.mine() then return UI.toast("Your clan is already in a FYT", true) end
+    local now = Util.now()
+    if ch.fytId then
+        local f = State.fyts[ch.fytId]
+        if not f or f.status ~= "ACTIVE" then return UI.toast("That FYT is no longer active", true) end
+        local roster = {}
+        local info = Fyt.snapshot(mine, roster)
+        local patch = { ["clans/" .. mine] = info }
+        for uid, r in pairs(roster) do patch["roster/" .. uid] = r end
+        if not DB.patch("active_fyts/" .. ch.fytId, patch) then return UI.toast("Could not join FYT", true) end
+    else
+        if Fyt.ofClan(ch.from) then return UI.toast("They are already fighting", true) end
+        local roster = {}
+        local clans = { [mine] = Fyt.snapshot(mine, roster), [ch.from] = Fyt.snapshot(ch.from, roster) }
+        if not DB.put("active_fyts/" .. Util.newId("f"), {
+            clans = clans, roster = roster, placeId = game.PlaceId, jobId = JOB,
+            challenger = ch.from, accepter = mine,
+            startTime = now, segmentStart = now, banked = 0, status = "ACTIVE", mpm = 0 }) then
+            return UI.toast("Could not start FYT", true)
+        end
+    end
+    DB.del("challenges/" .. mine .. "/" .. key)
+    local okR, reverse = DB.get("challenges/" .. ch.from .. "/" .. mine)
+    if okR and reverse then DB.del("challenges/" .. ch.from .. "/" .. mine) end
+    UI.toast("FYT is LIVE")
+    App.refresh(false)
+end
+
+-- results: map clanId -> "W" | "L" | "D" | "C". History is write-once, so a double finish is harmless.
+function Fyt.finish(id, f, results, reason)
+    local ok, existing = DB.get("fyt_history/" .. id)
+    if not ok then return end
+    if not existing then
+        local clans = {}
+        for cid, c in pairs(f.clans) do
+            local total = Fyt.clanTotals(f, cid)
+            clans[cid] = { name = c.name, tag = c.tag, spam = total, result = results[cid] or "L" }
+        end
+        local rec = { clans = clans, duration = math.floor(Fyt.elapsed(f)), endedAt = math.floor(Util.now()),
+            reason = reason, mvp = Fyt.mvp(f) }
+        if not DB.put("fyt_history/" .. id, rec) then return end
+    end
+    DB.del("active_fyts/" .. id)
+    State.fyts[id] = nil
+    UI.toast("FYT ended: " .. reason)
+    App.refresh(true)
+end
+
+function Fyt.eliminate(id, f, loser, reason)
+    f.clans[loser].out = true
+    local left = Fyt.standing(f)
+    if #left <= 1 then
+        local results = {}
+        if left[1] then results[left[1]] = "W" end
+        Fyt.finish(id, f, results, reason)
+    else
+        DB.patch("active_fyts/" .. id .. "/clans/" .. loser, { out = true })
+        DB.del("active_fyts/" .. id .. "/grace/" .. loser)
+    end
+end
+
+-- Runs on every poll for FYTs this player belongs to.
+function Fyt.referee(id, f)
+    local now, path = Util.now(), "active_fyts/" .. id
+    if f.status == "PAUSED_MIGRATION" then
+        if now - (f.pausedAt or now) > CONFIG.MIGRATION_LIMIT then
+            local results = {}
+            for _, cid in ipairs(Fyt.standing(f)) do results[cid] = "D" end
+            Fyt.finish(id, f, results, "Draw (not resumed in 30 minutes)")
+        end
+        return
+    end
+    -- Nobody anywhere is sending heartbeats: the server died. Pause, never award a win.
+    local last = Fyt.lastBeat(f)
+    if now - last > CONFIG.BEAT_STALE * 1.5 then
+        DB.patch(path, { status = "PAUSED_MIGRATION", pausedAt = last,
+            banked = (f.banked or 0) + math.max(0, last - (f.segmentStart or last)) })
+        DB.del(path .. "/grace")
+        return
+    end
+    if not Fyt.isKeeper(f) or now - (f.segmentStart or now) < CONFIG.SETTLE then return end
+    local silent, left = {}, Fyt.standing(f)
+    for _, cid in ipairs(left) do
+        local alive = false
+        for uid, r in pairs(f.roster) do
+            if r.c == cid and Util.present(uid) then
+                local d = f.fighters and f.fighters[uid]
+                local lastMsg = math.max(d and d.last or 0, Fyt.counts[uid] and Fyt.counts[uid].last or 0,
+                    f.segmentStart or 0)
+                if now - lastMsg < CONFIG.AFK_AFTER then alive = true end
+            end
+        end
+        if not alive then table.insert(silent, cid) end
+    end
+    local isSilent = {}
+    for _, cid in ipairs(silent) do isSilent[cid] = true end
+    local allSilent = #silent == #left
+    for _, cid in ipairs(left) do
+        local deadline = f.grace and f.grace[cid]
+        if isSilent[cid] and not allSilent then
+            if not deadline then
+                DB.put(path .. "/grace/" .. cid, now + CONFIG.GRACE)
+            elseif now >= deadline then
+                Fyt.eliminate(id, f, cid, f.clans[cid].tag .. " dropped (grace expired)")
+                return
+            end
+        elseif deadline then
+            DB.del(path .. "/grace/" .. cid)
+        end
+    end
+    -- If every side goes quiet for a long time, it is a draw rather than anyone's win.
+    if allSilent then
+        Fyt.quiet[id] = Fyt.quiet[id] or now
+        if now - Fyt.quiet[id] > CONFIG.MIGRATION_LIMIT then
+            local results = {}
+            for _, cid in ipairs(left) do results[cid] = "D" end
+            Fyt.finish(id, f, results, "Draw (both sides silent)")
+        end
+    else
+        Fyt.quiet[id] = nil
+    end
+end
+
+function Fyt.beat(id, f)
+    if f.status ~= "ACTIVE" or f.jobId ~= JOB or not Fyt.onRoster(f, ME) or State.readOnly then return end
+    DB.put("active_fyts/" .. id .. "/beats/" .. ME, { c = Fyt.onRoster(f, ME), t = Util.now(), job = JOB })
+end
+
+function Fyt.flush(id, f) -- the keeper uploads message counts for every fighter in the server
+    if f.status ~= "ACTIVE" or not Fyt.isKeeper(f) then return end
+    local patch, changed = {}, false
+    for uid, p in pairs(Fyt.pending) do
+        if Fyt.onRoster(f, uid) and not f.clans[Fyt.onRoster(f, uid)].out then
+            local db = f.fighters and f.fighters[uid]
+            local entry = { n = (db and db.n or 0) + p.n, last = p.last }
+            patch["fighters/" .. uid] = entry
+            f.fighters = f.fighters or {}
+            f.fighters[uid] = entry
+            changed = true
+        end
+    end
+    Fyt.pending = {}
+    Fyt.flushed = true
+    local mpm = 0
+    for _, e in ipairs(Fyt.recent) do
+        if Util.now() - e.t <= 60 and Fyt.onRoster(f, e.u) then mpm = mpm + 1 end
+    end
+    if changed or mpm ~= f.mpm then
+        patch.mpm = mpm
+        DB.patch("active_fyts/" .. id, patch)
+    end
+end
+
+function Fyt.canResume(f)
+    if f.status ~= "PAUSED_MIGRATION" or not Fyt.onRoster(f, ME) then return false end
+    for _, cid in ipairs(Fyt.standing(f)) do
+        local here = false
+        for uid, r in pairs(f.roster) do
+            if r.c == cid and Util.present(uid) then here = true end
+        end
+        if not here then return false end
+    end
+    return true
+end
+
+function Fyt.resume(id)
+    local ok, f = DB.get("active_fyts/" .. id)
+    if not ok or not f or f.status ~= "PAUSED_MIGRATION" then return end
+    DB.del("active_fyts/" .. id .. "/beats")
+    DB.del("active_fyts/" .. id .. "/grace")
+    DB.patch("active_fyts/" .. id, { status = "ACTIVE", jobId = JOB, placeId = game.PlaceId,
+        segmentStart = Util.now() })
+    Fyt.pending = {}
+    UI.toast("FYT resumed in this server")
+    App.refresh(false)
+end
+
+------------------------------------------------ diplomacy
+function Fyt.activeFighters(f, clanId)
+    local list = {}
+    for uid, d in pairs(f.fighters or {}) do
+        if Fyt.onRoster(f, uid) == clanId and Util.present(uid)
+            and Util.now() - (d.last or 0) <= CONFIG.SPAM_WINDOW then list[uid] = true end
+    end
+    return list
+end
+function Fyt.leaderHere(clanId)
+    local c = State.clans[clanId]
+    for uid in pairs(c and c.members or {}) do
+        if Util.present(uid) and Clan.can("CanProposeCompromise", c, uid) then return true end
+    end
+    return false
+end
+function Fyt.tally(f, clanId, topic)
+    local active = Fyt.activeFighters(f, clanId)
+    local total, yes = Util.count(active), 0
+    local votes = f.votes and f.votes[topic] or {}
+    for uid in pairs(active) do if votes[uid] then yes = yes + 1 end end
+    return yes, math.max(1, math.ceil(total * CONFIG.VOTE_RATIO)), total
+end
+
+-- Returns true once this player (or their clan's vote) has authority to act.
+function Fyt.authorize(id, f, topic)
+    if Clan.can("CanProposeCompromise") then return true end
+    local mine = State.myClanId
+    if Fyt.leaderHere(mine) then UI.toast("A leader is online; ask them", true) return false end
+    if not Fyt.activeFighters(f, mine)[ME] then UI.toast("Only active fighters can vote", true) return false end
+    DB.put("active_fyts/" .. id .. "/votes/" .. topic .. "/" .. ME, true)
+    f.votes = f.votes or {}
+    f.votes[topic] = f.votes[topic] or {}
+    f.votes[topic][ME] = true
+    local yes, need = Fyt.tally(f, mine, topic)
+    if yes >= need then return true end
+    UI.toast("Vote recorded " .. yes .. "/" .. need)
+    return false
+end
+
+function Fyt.propose(id, kind)
+    local f, mine = State.fyts[id], State.myClanId
+    if not f or f.status ~= "ACTIVE" or Fyt.onRoster(f, ME) ~= mine then return end
+    if f.proposal and f.proposal.expires > Util.now() then return UI.toast("A proposal is already pending", true) end
+    local cd = f.cooldown and f.cooldown[mine]
+    if cd and cd > Util.now() then return UI.toast("Cooldown " .. Util.clock(cd - Util.now()), true) end
+    local topic = "send_" .. mine .. "_" .. kind
+    if not Fyt.authorize(id, f, topic) then return end
+    DB.del("active_fyts/" .. id .. "/votes")
+    DB.put("active_fyts/" .. id .. "/proposal", { id = Util.newId("p"), kind = kind, from = mine,
+        expires = Util.now() + CONFIG.PROPOSAL_TTL })
+    UI.toast(kind .. " proposal sent")
+    App.refresh(false)
+end
+
+function Fyt.respond(id, proposalId, accept)
+    local ok, f = DB.get("active_fyts/" .. id)
+    local mine = State.myClanId
+    local p = ok and f and f.proposal
+    if not p or p.id ~= proposalId or p.expires < Util.now() or p.from == mine then
+        return UI.toast("Proposal expired", true)
+    end
+    if not Fyt.authorize(id, f, (accept and "yes_" or "no_") .. mine .. "_" .. p.id) then return end
+    local path = "active_fyts/" .. id
+    if not accept then
+        DB.put(path .. "/cooldown/" .. p.from, Util.now() + CONFIG.PROPOSAL_COOLDOWN)
+        DB.del(path .. "/proposal")
+    else
+        DB.put(path .. "/proposal/accepted/" .. mine, true)
+        p.accepted = p.accepted or {}
+        p.accepted[mine] = true
+        for _, cid in ipairs(Fyt.standing(f)) do
+            if cid ~= p.from and not p.accepted[cid] then return UI.toast("Waiting for other clans") end
+        end
+        DB.del(path .. "/proposal")
+        if p.kind == "Concede" then
+            Fyt.eliminate(id, f, p.from, f.clans[p.from].tag .. " conceded")
+        else
+            local results = {}
+            for _, cid in ipairs(Fyt.standing(f)) do results[cid] = p.kind == "Draw" and "D" or "C" end
+            Fyt.finish(id, f, results, p.kind == "Draw" and "Draw" or "Mutual Compromise")
+        end
+    end
+    App.refresh(false)
+end
+
+---------------------------------------------------------------- CHAT SCANNER
+Chat.ids, Chat.window, Chat.mine = {}, {}, 0
+
+function Chat.ingest(userId, messageId)
+    userId = tostring(userId)
+    if messageId then
+        if Chat.ids[messageId] then return end
+        Chat.ids[messageId] = os.clock()
+    end
+    local now = Util.now()
+    local rec = Fyt.counts[userId] or { n = 0 }
+    rec.n, rec.last = rec.n + 1, now
+    Fyt.counts[userId] = rec
+    local p = Fyt.pending[userId] or { n = 0 }
+    p.n, p.last = p.n + 1, now
+    Fyt.pending[userId] = p
+    table.insert(Fyt.recent, { u = userId, t = now })
+    if userId == ME then Chat.mine = Chat.mine + 1 end
+    local cid = Clan.of(userId)
+    if cid then
+        Chat.window[cid] = Chat.window[cid] or {}
+        table.insert(Chat.window[cid], now)
+    end
+end
+
+function Chat.prune()
+    local now, keep = Util.now(), {}
+    for _, e in ipairs(Fyt.recent) do if now - e.t <= 60 then table.insert(keep, e) end end
+    Fyt.recent = keep
+    for cid, list in pairs(Chat.window) do
+        local k = {}
+        for _, t in ipairs(list) do if now - t <= 60 then table.insert(k, t) end end
+        Chat.window[cid] = k
+    end
+    for id, t in pairs(Chat.ids) do if os.clock() - t > 120 then Chat.ids[id] = nil end end
+end
+
+function Chat.checkClash()
+    local mine = State.myClanId
+    if not mine or Fyt.mine() or #(Chat.window[mine] or {}) < CONFIG.CLASH_COUNT then return end
+    if not Clan.can("CanStartFYT") then return end
+    local c = State.clans[mine]
+    local myOrder = Clan.role(c, ME).order or 0
+    for uid in pairs(c.members) do -- only the highest-ranking present member is prompted
+        if uid ~= ME and Util.present(uid) and Clan.can("CanStartFYT", c, uid) then
+            local o = Clan.role(c, uid).order or 0
+            if o > myOrder or (o == myOrder and tonumber(uid) < tonumber(ME)) then return end
+        end
+    end
+    for other, list in pairs(Chat.window) do
+        if other ~= mine and State.clans[other] and #list >= CONFIG.CLASH_COUNT and not Fyt.ofClan(other) then
+            local key = "clash_" .. other
+            if not State.seen[key] or os.clock() - State.seen[key] > 600 then
+                State.seen[key] = os.clock()
+                UI.confirm("Clash detected!", "Start an official FYT against [" .. State.clans[other].tag .. "] "
+                    .. State.clans[other].name .. "?", "Start FYT", function() Fyt.challenge(other, true) end)
+            end
+        end
+    end
+end
+
+function Chat.hook()
+    pcall(function()
+        connect(TextChatService.MessageReceived, function(m)
+            if m.TextSource then Chat.ingest(m.TextSource.UserId, m.MessageId) end
+        end)
+    end)
+    task.spawn(function()
+        local events = Replicated:WaitForChild("DefaultChatSystemChatEvents", 10)
+        local done = events and events:WaitForChild("OnMessageDoneFiltering", 10)
+        if not done or not App.alive then return end
+        connect(done.OnClientEvent, function(data)
+            local uid = data.SpeakerUserId
+            if not uid then
+                local pl = Players:FindFirstChild(tostring(data.FromSpeaker))
+                uid = pl and pl.UserId
+            end
+            if uid and uid > 0 then Chat.ingest(uid, data.ID and ("legacy" .. data.ID) or nil) end
+        end)
+    end)
+end
+
+---------------------------------------------------------------- WAR ROOM (scheduled clan fights) + HOT SERVERS
+State.sched, State.presence = {}, {}
+
+function War.fmt(t) return os.date("%a %d %b %H:%M", math.floor(t)) end -- the player's local time
+function War.eta(t)
+    local d = t - Util.now()
+    if d <= 0 then return "FIGHT TIME" end
+    if d >= 86400 then return string.format("in %dd %dh", math.floor(d / 86400), math.floor(d / 3600) % 24) end
+    return string.format("in %dh %02dm", math.floor(d / 3600), math.floor(d / 60) % 60)
+end
+function War.involved(sf) local m = State.myClanId return m ~= nil and (sf.from == m or sf.to == m) end
+function War.otherTag(sf) return State.myClanId == sf.from and sf.toTag or sf.fromTag end
+function War.count() -- fights waiting for MY clan to act
+    local n, m = 0, State.myClanId
+    for _, sf in pairs(State.sched) do
+        if m and sf.status ~= "ACCEPTED" and sf.waiting == m then n = n + 1 end
+    end
+    return n
+end
+function War.after() -- refresh, and rebuild the War Room window if it is open
+    App.refresh(true)
+    if War.shade and War.shade.Parent and War.closeFn then
+        pcall(War.closeFn) War.closeFn = nil
+        Tabs.warRoom()
+    end
+    State.dirty = true
+end
+
+function War.propose(targetId, t)
+    if not Clan.guard() then return end
+    local mine = State.myClanId
+    if not Clan.can("CanStartFYT") then return UI.toast("Your rank cannot schedule fights", true) end
+    local me, them = State.clans[mine], State.clans[targetId]
+    if not me or not them or targetId == mine then return end
+    local now = Util.now()
+    if t < now + CONFIG.WAR_MIN_LEAD or t > now + CONFIG.WAR_MAX_AHEAD * 3600 then
+        return UI.toast("Pick a time between 10 minutes and 7 days ahead", true)
+    end
+    for _, sf in pairs(State.sched) do
+        if (sf.from == mine and sf.to == targetId) or (sf.from == targetId and sf.to == mine) then
+            return UI.toast("You already have a fight planned with them", true)
+        end
+    end
+    local id = Util.newId("w")
+    local rec = { from = mine, to = targetId, fromName = me.name, fromTag = me.tag, toName = them.name, toTag = them.tag,
+        time = math.floor(t), origTime = math.floor(t), status = "PENDING", waiting = targetId, by = LP.Name,
+        placeId = game.PlaceId, jobId = JOB, created = math.floor(now) }
+    if DB.put("scheduled_fights/" .. id, rec) then
+        State.sched[id] = rec
+        UI.toast("Challenge sent to [" .. them.tag .. "]")
+        War.after()
+    end
+end
+
+function War.counter(id, t) -- the challenged clan moves the time by a few hours
+    local sf = State.sched[id]
+    if not Clan.guard() or not sf or not Clan.can("CanStartFYT") then return end
+    if sf.status ~= "PENDING" or sf.to ~= State.myClanId then return end
+    if math.abs(t - sf.origTime) > CONFIG.WAR_MAX_ADJUST * 3600 + 1 or t < Util.now() + CONFIG.WAR_MIN_LEAD then
+        return UI.toast("That time is out of range", true)
+    end
+    if DB.patch("scheduled_fights/" .. id, { time = math.floor(t), status = "COUNTERED", waiting = sf.from, adjustedBy = LP.Name }) then
+        UI.toast("New time sent to [" .. sf.fromTag .. "]")
+    end
+    War.after()
+end
+
+function War.accept(id)
+    local sf = State.sched[id]
+    if not Clan.guard() or not sf or not Clan.can("CanStartFYT") then return end
+    if sf.status == "ACCEPTED" or sf.waiting ~= State.myClanId then return end
+    if sf.time < Util.now() then return UI.toast("That time has already passed", true) end
+    if DB.patch("scheduled_fights/" .. id, { status = "ACCEPTED", acceptedBy = LP.Name }) then
+        UI.toast("Fight accepted: " .. War.fmt(sf.time))
+    end
+    War.after()
+end
+
+function War.remove(id, verb)
+    if not Clan.guard() or not Clan.can("CanStartFYT") then return UI.toast("Your rank cannot do that", true) end
+    if DB.del("scheduled_fights/" .. id) then State.sched[id] = nil UI.toast(verb or "Removed") end
+    War.after()
+end
+
+function War.hostHere(id)
+    if not Clan.can("CanStartFYT") then return end
+    if DB.patch("scheduled_fights/" .. id, { placeId = game.PlaceId, jobId = JOB }) then UI.toast("This server is now the fight server") end
+    War.after()
+end
+
+function War.join(sf)
+    local m = State.myClanId
+    if not m or (sf.from ~= m and sf.to ~= m) then return UI.toast("Only the two clans can join", true) end
+    if sf.jobId == JOB then return UI.toast("You are already in the fight server") end
+    Tabs.hop(sf)
+end
+
+function War.pickTime(title, start, lo, hi, confirmText, fn)
+    UI.modal(title, function(body, close)
+        local t = math.clamp(start, lo, hi)
+        local big = UI.label(body, "", { font = Enum.Font.GothamBold, size = 17, align = Enum.TextXAlignment.Center })
+        local info = UI.label(body, "", { size = 12, color = UI.C.dim, align = Enum.TextXAlignment.Center })
+        local function show()
+            big.Text = War.fmt(t)
+            info.Text = War.eta(t) .. "   •   allowed " .. War.fmt(lo) .. " to " .. War.fmt(hi)
+        end
+        local function step(sec) return function() t = math.clamp(t + sec, lo, hi) show() end end
+        UI.row(body, { { "-1h", step(-3600) }, { "-30m", step(-1800) }, { "+30m", step(1800) }, { "+1h", step(3600) } })
+        UI.row(body, { { "+3h", step(10800) }, { "+6h", step(21600) }, { "+12h", step(43200) }, { "+1d", step(86400) } })
+        UI.button(body, confirmText, function() close() fn(t) end, UI.C.green)
+        show()
+    end)
+end
+
+function War.openChallenge(targetId)
+    local them = State.clans[targetId]
+    if not them then return end
+    local now = Util.now()
+    local start = math.ceil((now + 3600) / 1800) * 1800
+    War.pickTime("Fight vs [" .. them.tag .. "]", start, now + CONFIG.WAR_MIN_LEAD, now + CONFIG.WAR_MAX_AHEAD * 3600,
+        "Send challenge", function(t) War.propose(targetId, t) end)
+end
+
+function War.chooseTarget()
+    local opts, mine = {}, State.myClanId
+    for other, o in pairs(State.clans) do
+        if other ~= mine then
+            local s = State.stats[other]
+            table.insert(opts, { "[" .. o.tag .. "] " .. o.name .. (s and ("  •  " .. s.rank.label) or ""),
+                function() War.openChallenge(other) end, Util.hex(o.color) })
+        end
+    end
+    UI.dropdown("Challenge which clan?", opts)
+end
+
+-- one fight card, used in the War Room and in the Active FYTs tab
+function War.card(parent, id, sf)
+    local mine, canS = State.myClanId, Clan.can("CanStartFYT")
+    local us = War.involved(sf)
+    local card = UI.card(parent)
+    UI.title(card, "[" .. sf.fromTag .. "]  vs  [" .. sf.toTag .. "]")
+    local waitingMe = sf.status ~= "ACCEPTED" and sf.waiting == mine
+    local status, color
+    if sf.status == "ACCEPTED" then status, color = "ACCEPTED", UI.C.green
+    elseif waitingMe and sf.status == "PENDING" then status, color = "[" .. sf.fromTag .. "] challenged you", UI.C.amber
+    elseif waitingMe then status, color = "[" .. sf.toTag .. "] moved the time. Accept it?", UI.C.amber
+    else status, color = "Waiting for [" .. (sf.waiting == sf.to and sf.toTag or sf.fromTag) .. "]", UI.C.dim end
+    UI.label(card, status, { font = Enum.Font.GothamBold, size = 12, color = color })
+    UI.label(card, War.fmt(sf.time) .. "   •   " .. War.eta(sf.time), { font = Enum.Font.GothamMedium, size = 13 })
+    if sf.status == "COUNTERED" then
+        UI.label(card, "Time was moved from " .. War.fmt(sf.origTime), { size = 11, color = UI.C.dim })
+    end
+    if not us then
+        UI.label(card, "Only members of these two clans can join.", { size = 11, color = UI.C.dim })
+        return card
+    end
+    if not canS then
+        UI.label(card, "Only ranks with Start FYT can manage fights.", { size = 11, color = UI.C.dim })
+    end
+    local row = {}
+    if sf.status == "ACCEPTED" then
+        if sf.jobId ~= JOB then table.insert(row, { "Join fight server", function() War.join(sf) end, UI.C.green })
+        else UI.label(card, "You are in the fight server.", { size = 11, color = UI.C.green }) end
+        if canS then
+            if sf.jobId ~= JOB then table.insert(row, { "Host here instead", function() War.hostHere(id) end }) end
+            local near = math.abs(Util.now() - sf.time) <= 3600 or Util.now() > sf.time
+            if sf.jobId == JOB and near then
+                table.insert(row, { "Start FYT now", function() Fyt.challenge(sf.from == mine and sf.to or sf.from) end, UI.C.red })
+            end
+            table.insert(row, { "Cancel", function() War.remove(id, "Fight cancelled") end, UI.C.red })
+        end
+    elseif canS and waitingMe then
+        table.insert(row, { "Accept", function() War.accept(id) end, UI.C.green })
+        if sf.status == "PENDING" then
+            table.insert(row, { "Change time", function()
+                War.pickTime("Move the fight (max +/-" .. CONFIG.WAR_MAX_ADJUST .. "h)", sf.time,
+                    math.max(Util.now() + CONFIG.WAR_MIN_LEAD, sf.origTime - CONFIG.WAR_MAX_ADJUST * 3600),
+                    sf.origTime + CONFIG.WAR_MAX_ADJUST * 3600, "Send new time", function(t) War.counter(id, t) end)
+            end, UI.C.amber })
+        end
+        table.insert(row, { "Decline", function() War.remove(id, "Declined") end, UI.C.red })
+    elseif canS then
+        table.insert(row, { "Cancel", function() War.remove(id, "Cancelled") end, UI.C.red })
+    end
+    UI.row(card, row)
+    return card
+end
+
+function Tabs.warRoom()
+    War.closeFn, War.shade = UI.modal("War Room", function(body, close)
+        if Clan.can("CanStartFYT") then
+            UI.button(body, "Challenge a clan (pick a time)", function() close() War.chooseTarget() end, UI.C.red)
+        end
+        local list = {}
+        for id, sf in pairs(State.sched) do if War.involved(sf) then table.insert(list, { id = id, sf = sf }) end end
+        table.sort(list, function(a, b) return a.sf.time < b.sf.time end)
+        if #list == 0 then UI.label(body, "No fights planned. Challenge a clan and agree on a time.", { color = UI.C.dim }) end
+        for _, e in ipairs(list) do War.card(body, e.id, e.sf) end
+    end)
+end
+
+-- Hot servers: where members of two or more clans are in the same server right now
+function War.beat()
+    if State.readOnly then return end
+    DB.put("presence/" .. ME, { job = JOB, place = game.PlaceId, clan = State.myClanId or "", name = LP.Name,
+        t = math.floor(Util.now()) })
+end
+
+function War.hot()
+    local now, servers = Util.now(), {}
+    for uid, p in pairs(State.presence or {}) do
+        if type(p) == "table" and p.job and now - (p.t or 0) <= CONFIG.PRESENCE_TTL then
+            local c = p.clan and p.clan ~= "" and State.clans[p.clan]
+            if c and c.members and c.members[uid] then -- must really be a member, so nobody can fake a clan
+                local sv = servers[p.job]
+                if not sv then sv = { job = p.job, place = p.place, clans = {}, total = 0, ncl = 0 } servers[p.job] = sv end
+                if not sv.clans[p.clan] then sv.clans[p.clan] = 0 sv.ncl = sv.ncl + 1 end
+                sv.clans[p.clan] = sv.clans[p.clan] + 1
+                sv.total = sv.total + 1
+            end
+        end
+    end
+    local out = {}
+    for _, sv in pairs(servers) do if sv.ncl >= 2 then table.insert(out, sv) end end
+    table.sort(out, function(a, b)
+        if a.ncl ~= b.ncl then return a.ncl > b.ncl end
+        if a.total ~= b.total then return a.total > b.total end
+        return tostring(a.job) < tostring(b.job)
+    end)
+    return out
+end
+function War.hotSig()
+    local parts = {}
+    for _, h in ipairs(War.hot()) do table.insert(parts, h.job .. ":" .. h.ncl .. ":" .. h.total) end
+    return table.concat(parts, ",")
+end
+
+function War.hotCard(parent, h)
+    local card = UI.card(parent)
+    UI.stroke(card, Color3.fromRGB(255, 140, 40), 0).Thickness = 2
+    UI.title(card, "HOT SERVER", Color3.fromRGB(255, 160, 60))
+    local ids = {}
+    for cid in pairs(h.clans) do table.insert(ids, cid) end
+    table.sort(ids)
+    local parts = {}
+    for _, cid in ipairs(ids) do
+        table.insert(parts, "[" .. State.clans[cid].tag .. "] x" .. h.clans[cid])
+    end
+    UI.label(card, table.concat(parts, "   vs   "), { font = Enum.Font.GothamBold, size = 13 })
+    local live = false
+    for _, f in pairs(State.fyts) do if f.jobId == h.job then live = true end end
+    UI.label(card, h.total .. " clan members here  •  " .. (live and "FYT is LIVE" or "no FYT started yet - a chance to start one"),
+        { size = 12, color = live and UI.C.green or UI.C.sub })
+    if h.job ~= JOB then
+        UI.button(card, "Join this server", function() Tabs.hop({ placeId = h.place, jobId = h.job }) end, UI.C.green)
+    else
+        UI.label(card, "You are in this server.", { size = 11, color = UI.C.dim })
+    end
+end
+
+function War.popups()
+    local mine, now = State.myClanId, Util.now()
+    if not mine then return end
+    local canS = Clan.can("CanStartFYT")
+    for id, sf in pairs(State.sched) do
+        if War.involved(sf) then
+            local key = "w" .. id .. sf.time .. sf.status
+            if sf.status ~= "ACCEPTED" and sf.waiting == mine and canS and not State.seen[key] then
+                State.seen[key] = true
+                UI.toast(sf.status == "PENDING" and ("War challenge from [" .. sf.fromTag .. "]: open the War Room")
+                    or ("[" .. sf.toTag .. "] moved the fight time: open the War Room"))
+            elseif sf.status == "ACCEPTED" then
+                local d = sf.time - now
+                if d <= 300 and d > 0 and not State.seen[key .. "soon"] then
+                    State.seen[key .. "soon"] = true
+                    UI.toast("Fight vs [" .. War.otherTag(sf) .. "] in " .. math.ceil(d / 60) .. " min. Join the fight server!")
+                elseif d <= 0 and d > -900 and not State.seen[key .. "now"] then
+                    State.seen[key .. "now"] = true
+                    UI.toast("FIGHT TIME vs [" .. War.otherTag(sf) .. "]!")
+                end
+            end
+            local over = now > sf.time + CONFIG.WAR_GRACE or (sf.status ~= "ACCEPTED" and now > sf.time)
+            if not over and sf.status == "ACCEPTED" and now >= sf.time - 900 then -- the FYT itself has begun
+                for _, f in pairs(State.fyts) do
+                    if f.clans and f.clans[sf.from] and f.clans[sf.to] then over = true end
+                end
+            end
+            if over and canS and not State.readOnly then
+                DB.del("scheduled_fights/" .. id)
+                State.sched[id] = nil
+                State.dirty = true
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------- UI TOOLKIT (Novoline look)
+-- Glass panels, soft buttons, white selected pills and the grey palette follow the Novoline interface.
+local TweenService = game:GetService("TweenService")
+local WHITE = Color3.new(1, 1, 1)
+local RunService = game:GetService("RunService")
+
+---------------------------------------------------------------- THEMES (animated looping gradients)
+-- colors: gradient stops (looped back to the first), speed: degrees/second the gradient sweeps,
+-- pill: colour of the selected tab pill. Keep colours fairly deep so white text stays readable.
+UI.THEME_ORDER = { "Classic", "Bloody Gangwar", "GTA 6", "Sunny Day", "Witchcraft Purple", "Love in Air" }
+UI.THEMES = {
+    ["Classic"]           = { colors = { {8, 8, 9}, {26, 26, 28} }, speed = 0, rot = 90, pill = {242, 242, 244} },
+    ["Bloody Gangwar"]    = { colors = { {14, 0, 2}, {120, 6, 16}, {26, 0, 4}, {190, 18, 26} }, speed = 38, rot = 45, pill = {255, 206, 206} },
+    ["GTA 6"]             = { colors = { {214, 38, 120}, {236, 112, 28}, {104, 36, 176}, {14, 150, 170} }, speed = 32, rot = 45, pill = {255, 238, 205} },
+    ["Sunny Day"]         = { colors = { {232, 112, 18}, {222, 160, 24}, {34, 140, 224}, {16, 104, 196} }, speed = 28, rot = 45, pill = {255, 255, 255} },
+    ["Witchcraft Purple"] = { colors = { {18, 4, 38}, {92, 26, 156}, {38, 8, 78}, {146, 52, 208} }, speed = 30, rot = 45, pill = {234, 210, 255} },
+    ["Love in Air"]       = { colors = { {230, 52, 118}, {170, 20, 90}, {255, 120, 168}, {140, 16, 84} }, speed = 26, rot = 45, pill = {255, 226, 238} },
+}
+for _, t in pairs(UI.THEMES) do
+    local n, keys = #t.colors, {}
+    for i = 0, n do -- first colour repeated at the end so the loop has no seam
+        local c = t.colors[(i % n) + 1]
+        table.insert(keys, ColorSequenceKeypoint.new(i / n, Color3.fromRGB(c[1], c[2], c[3])))
+    end
+    t.seq = ColorSequence.new(keys)
+    t.pillColor = Color3.fromRGB(t.pill[1], t.pill[2], t.pill[3])
+end
+UI.themed = {}                       -- every glass surface's gradient
+UI.bannerGrads = {}                  -- every banner's moving gradient
+UI.theme = UI.THEMES["Classic"]
+State.theme, State.anim = "Classic", true
+UI.themeFile = "FYTHub_theme.json"
+
+function UI.paint(g)
+    g.Color = UI.theme.seq
+    g.Rotation = UI.theme.rot
+end
+function UI.saveTheme()
+    if writefile then
+        pcall(writefile, UI.themeFile, HttpService:JSONEncode({ theme = State.theme, anim = State.anim }))
+    end
+end
+function UI.loadTheme()
+    if not (isfile and readfile) then return end
+    local ok, d = pcall(function() if isfile(UI.themeFile) then return Net.decode(readfile(UI.themeFile)) end end)
+    if ok and type(d) == "table" and UI.THEMES[d.theme] then
+        State.theme, State.anim = d.theme, d.anim ~= false
+        UI.theme = UI.THEMES[d.theme]
+        UI.C.pill = UI.theme.pillColor
+    end
+end
+function UI.setTheme(name)
+    if not UI.THEMES[name] then return end
+    State.theme, UI.theme = name, UI.THEMES[name]
+    UI.C.pill = UI.theme.pillColor
+    for i = #UI.themed, 1, -1 do
+        local g = UI.themed[i]
+        if g.Parent then UI.paint(g) else table.remove(UI.themed, i) end
+    end
+    UI.saveTheme()
+    if UI.page then Tabs.render() end
+end
+
+UI.C = {
+    bg = Color3.fromRGB(18, 18, 18), card = Color3.fromRGB(30, 30, 30), line = Color3.fromRGB(44, 44, 44),
+    text = Color3.fromRGB(244, 244, 244), sub = Color3.fromRGB(205, 205, 205), dim = Color3.fromRGB(150, 150, 156),
+    pill = Color3.fromRGB(242, 242, 244), ink = Color3.fromRGB(18, 18, 20),
+    go = Color3.fromRGB(64, 186, 255),                                              -- live / positive
+    red = Color3.fromRGB(255, 96, 96), redBg = Color3.fromRGB(62, 20, 24),          -- danger
+    amber = Color3.fromRGB(245, 197, 66), amberBg = Color3.fromRGB(56, 46, 12),     -- warning
+}
+UI.C.green = UI.C.go -- primary actions and "live" status use this key
+
+local function kp(t, v) return NumberSequenceKeypoint.new(t, v) end
+
+function UI.make(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+function UI.round(o, r) return UI.make("UICorner", { CornerRadius = UDim.new(0, r or 12) }, o) end
+function UI.stroke(o, color, transparency)
+    return UI.make("UIStroke", { Color = color or UI.C.line, Thickness = 1, Transparency = transparency or 0.5,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o)
+end
+function UI.pad(o, n) UI.make("UIPadding", { PaddingTop = UDim.new(0, n), PaddingBottom = UDim.new(0, n),
+    PaddingLeft = UDim.new(0, n), PaddingRight = UDim.new(0, n) }, o) end
+function UI.list(o, gap, horizontal)
+    return UI.make("UIListLayout", { Padding = UDim.new(0, gap or 6), SortOrder = Enum.SortOrder.LayoutOrder,
+        FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical }, o)
+end
+function UI.order(parent) UI.n = (UI.n or 0) + 1 return UI.n end
+
+-- White inner rim with a light-from-above fade (Novoline "Rim").
+function UI.rim(o, soft)
+    local s = UI.make("UIStroke", { Color = WHITE, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o)
+    pcall(function() s.BorderStrokePosition = Enum.BorderStrokePosition.Inner end)
+    UI.make("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(soft
+        and { kp(0, 0.86), kp(0.4, 0.96), kp(1, 0.97) }
+        or { kp(0, 0.84), kp(0.5, 0.92), kp(1, 0.78) }) }, s)
+    return s
+end
+
+-- Novoline glass surface: dark body gradient, rim light, top shine and soft drop shadow.
+function UI.glass(o, radius, opts)
+    opts = opts or {}
+    o.BackgroundColor3, o.BackgroundTransparency, o.BorderSizePixel = WHITE, 0, 0
+    UI.round(o, radius)
+    local body = UI.make("UIGradient", { Name = "Body" }, o)
+    UI.paint(body)
+    table.insert(UI.themed, body)
+    UI.rim(o)
+    if opts.shine ~= false then
+        local shine = UI.make("CanvasGroup", { Name = "SurfaceShine", BackgroundTransparency = 1, BorderSizePixel = 0,
+            Size = UDim2.new(1, 0, 0, math.max(radius * 2, 22)), ZIndex = 0, Active = false }, o)
+        pcall(function() shine.Interactable = false end)
+        UI.round(shine, radius)
+        local fill = UI.make("Frame", { Name = "Fill", BackgroundColor3 = WHITE, BackgroundTransparency = 0.84,
+            BorderSizePixel = 0, Size = UDim2.fromScale(1, 1) }, shine)
+        UI.make("UIGradient", { Rotation = 90, Transparency = NumberSequence.new({
+            kp(0, 0.14), kp(0.3, 0.62), kp(0.62, 0.94), kp(1, 1) }) }, fill)
+    end
+    if opts.shadow ~= false then
+        pcall(function()
+            UI.make("UIShadow", { Name = "DarkGlow", Color = Color3.new(0, 0, 0), BlurRadius = UDim.new(0, 26),
+                Offset = UDim2.fromOffset(0, 10), Transparency = 0.45, ZIndex = -1 }, o)
+        end)
+    end
+end
+
+function UI.label(parent, text, opts)
+    opts = opts or {}
+    return UI.make("TextLabel", {
+        BackgroundTransparency = 1, Text = text, TextColor3 = opts.color or UI.C.text,
+        Font = opts.font or Enum.Font.GothamMedium, TextSize = opts.size or 13, TextWrapped = true,
+        TextXAlignment = opts.align or Enum.TextXAlignment.Left,
+        Size = opts.dim or UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        LayoutOrder = UI.order() }, parent)
+end
+function UI.title(parent, text, color) return UI.label(parent, text, { font = Enum.Font.GothamBold, size = 14, color = color }) end
+
+-- kinds: soft (grey glass chip) | primary (white pill) | danger | warn
+function UI.skin(b, kind, textColor)
+    local body, rim, tint = b:FindFirstChild("Body"), b:FindFirstChild("Rim"), b:FindFirstChild("Tint")
+    local soft = kind == "soft"
+    b.BackgroundTransparency = soft and 0.25 or 0
+    if body then body.Enabled = false end -- a UIGradient also tints the TEXT, so never use it on a button
+    if rim then rim.Enabled = soft end
+    if tint then tint.Enabled = kind == "danger" or kind == "warn" end
+    if kind == "primary" then
+        b.BackgroundColor3, b.TextColor3 = UI.C.pill, UI.C.ink
+    elseif kind == "danger" then
+        b.BackgroundColor3, b.TextColor3 = UI.C.redBg, UI.C.red
+        if tint then tint.Color = UI.C.red end
+    elseif kind == "warn" then
+        b.BackgroundColor3, b.TextColor3 = UI.C.amberBg, UI.C.amber
+        if tint then tint.Color = UI.C.amber end
+    else
+        b.BackgroundColor3, b.TextColor3 = Color3.fromRGB(42, 42, 46), textColor or UI.C.text
+    end
+end
+
+function UI.button(parent, text, fn, color, width, radius)
+    local kind, ink = "soft", nil
+    if color == UI.C.go then kind = "primary"
+    elseif color == UI.C.red then kind = "danger"
+    elseif color == UI.C.amber then kind = "warn"
+    else ink = color end
+    local r = radius or 12
+    local b = UI.make("TextButton", {
+        Text = text, Font = Enum.Font.GothamBold, TextSize = 13, TextWrapped = true, AutoButtonColor = false,
+        BorderSizePixel = 0, BackgroundColor3 = WHITE, Size = width or UDim2.new(1, 0, 0, 34),
+        LayoutOrder = UI.order() }, parent)
+    UI.round(b, r)
+    UI.make("UIGradient", { Name = "Body", Rotation = 90,
+        Color = ColorSequence.new(Color3.fromRGB(46, 46, 49), Color3.fromRGB(32, 32, 35)) }, b)
+    UI.rim(b, true).Name = "Rim"
+    UI.make("UIStroke", { Name = "Tint", Thickness = 1, Transparency = 0.6, Enabled = false,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, b)
+    local lift = UI.make("Frame", { Name = "Lift", BackgroundColor3 = WHITE, BackgroundTransparency = 1,
+        BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), Active = false }, b)
+    UI.round(lift, r)
+    UI.skin(b, kind, ink)
+    local info = TweenInfo.new(0.18)
+    connect(b.MouseEnter, function() TweenService:Create(lift, info, { BackgroundTransparency = 0.93 }):Play() end)
+    connect(b.MouseLeave, function() TweenService:Create(lift, info, { BackgroundTransparency = 1 }):Play() end)
+    local busy = false
+    connect(b.Activated, function()
+        if busy then return end
+        busy = true
+        task.spawn(function()
+            local ok, err = pcall(fn, b)
+            if not ok then warn("[FYTHub] " .. tostring(err)) UI.toast("Action failed (see console)", true) end
+            busy = false
+        end)
+    end)
+    return b
+end
+
+function UI.row(parent, buttons) -- buttons: { {text, fn, color}, ... }
+    if #buttons == 0 then return end
+    local r = UI.make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 34),
+        LayoutOrder = UI.order() }, parent)
+    UI.list(r, 6, true)
+    local n = #buttons
+    for _, d in ipairs(buttons) do
+        UI.button(r, d[1], d[2], d[3], UDim2.new(1 / n, -math.ceil(6 * (n - 1) / n), 1, 0))
+    end
+    return r
+end
+
+function UI.card(parent)
+    local c = UI.make("Frame", { BackgroundColor3 = WHITE, Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y, BorderSizePixel = 0, LayoutOrder = UI.order() }, parent)
+    UI.round(c, 14)
+    c.BackgroundTransparency = 0.22
+    UI.make("UIGradient", { Name = "Body", Rotation = 90,
+        Color = ColorSequence.new(Color3.fromRGB(38, 38, 41), Color3.fromRGB(28, 28, 31)) }, c)
+    UI.rim(c, true)
+    UI.pad(c, 12) UI.list(c, 7)
+    return c
+end
+
+-- Banner images: downloaded once from CONFIG.BANNER_URL, saved to the executor's folder, then reused.
+-- Until an image arrives (or if the executor has no file access) the moving colour gradient shows instead.
+UI.assets, UI.assetWait, UI.assetFail = {}, {}, {}
+function UI.bannerImage(b, apply)
+    local toAsset = getcustomasset or getsynasset
+    if not (b.file and toAsset and writefile and isfile and readfile) then return end
+    local id = b.id
+    if UI.assets[id] then return apply(UI.assets[id]) end
+    if UI.assetFail[id] and os.clock() - UI.assetFail[id] < 60 then return end
+    if UI.assetWait[id] then return table.insert(UI.assetWait[id], apply) end
+    UI.assetWait[id] = { apply }
+    task.spawn(function()
+        local ok, asset = pcall(function()
+            local path = "FYTHub_banner_" .. id .. (b.file:match("%.%w+$") or ".jpg")
+            local function isImage(d) return type(d) == "string" and (d:sub(1, 2) == "\255\216" or d:sub(2, 4) == "PNG") end
+            if not (isfile(path) and isImage(readfile(path))) then
+                local got, data = pcall(function() return game:HttpGet(CONFIG.BANNER_URL .. b.file) end)
+                if not (got and isImage(data)) then
+                    local sent, _, body = Net.send("GET", CONFIG.BANNER_URL .. b.file)
+                    data = sent and body or nil
+                end
+                if not isImage(data) then return nil end
+                writefile(path, data)
+            end
+            return toAsset(path)
+        end)
+        local waiting = UI.assetWait[id]
+        UI.assetWait[id] = nil
+        if not (ok and asset) then UI.assetFail[id] = os.clock() return end
+        UI.assets[id] = asset
+        for _, fn in ipairs(waiting) do pcall(fn, asset) end
+    end)
+end
+
+function UI.banner(parent, b, title, sub, height, dim)
+    height = height or 64
+    local small = height <= 30
+    local f = UI.make("Frame", { BackgroundColor3 = WHITE, BorderSizePixel = 0,
+        BackgroundTransparency = dim and 0.6 or 0, Size = UDim2.new(1, 0, 0, height), LayoutOrder = UI.order() }, parent)
+    UI.round(f, math.min(14, height / 2))
+    local g = UI.make("UIGradient", { Color = b.seq, Rotation = 20 }, f) -- gradient is on the frame, never on the text
+    table.insert(UI.bannerGrads, g)
+    UI.rim(f, true)
+    UI.bannerImage(b, function(asset)
+        if not f.Parent then return end
+        local img = UI.make("ImageLabel", { BackgroundTransparency = 1, Image = asset, ScaleType = Enum.ScaleType.Crop,
+            ImageTransparency = dim and 0.6 or 0, Size = UDim2.fromScale(1, 1), ZIndex = 1 }, f) -- Crop fits any size
+        UI.round(img, math.min(14, height / 2))
+        if title ~= "" then -- soft shade so the text stays readable on bright pictures
+            local shade = UI.make("Frame", { Name = "Shade", BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45,
+                BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), ZIndex = 1 }, img)
+            UI.round(shade, math.min(14, height / 2))
+            UI.make("UIGradient", { Transparency = NumberSequence.new(0, 0.85) }, shade)
+        end
+    end)
+    UI.make("TextLabel", { BackgroundTransparency = 1, Text = title or b.name, TextColor3 = WHITE,
+        Font = Enum.Font.GothamBold, TextSize = small and 12 or 17, TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd, TextStrokeTransparency = 0.55,
+        Position = UDim2.fromOffset(14, small and 0 or 8), Size = UDim2.new(1, -28, 0, small and height or 24), ZIndex = 2 }, f)
+    if sub and not small then
+        UI.make("TextLabel", { BackgroundTransparency = 1, Text = sub, TextColor3 = WHITE, Font = Enum.Font.GothamMedium,
+            TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+            TextStrokeTransparency = 0.6, Position = UDim2.fromOffset(14, height - 24), Size = UDim2.new(1, -28, 0, 18), ZIndex = 2 }, f)
+    end
+    return f
+end
+
+function UI.input(parent, placeholder, value, onChange)
+    local t = UI.make("TextBox", {
+        PlaceholderText = placeholder, Text = value or "", ClearTextOnFocus = false,
+        Font = Enum.Font.GothamMedium, TextSize = 13, TextColor3 = UI.C.text, PlaceholderColor3 = UI.C.dim,
+        TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = UI.C.bg, BackgroundTransparency = 0.15,
+        BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 36), LayoutOrder = UI.order() }, parent)
+    UI.round(t, 12) UI.stroke(t, UI.C.line, 0.2)
+    UI.make("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, t)
+    if onChange then connect(t:GetPropertyChangedSignal("Text"), function() onChange(t.Text) end) end
+    return t
+end
+
+function UI.scroll(parent, size, pos)
+    local s = UI.make("ScrollingFrame", { BackgroundTransparency = 1, BorderSizePixel = 0, Size = size,
+        Position = pos or UDim2.new(), CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = UI.C.sub, ScrollBarImageTransparency = 0.6,
+        ScrollingDirection = Enum.ScrollingDirection.Y }, parent)
+    UI.list(s, 8) UI.pad(s, 2)
+    return s
+end
+
+function UI.drag(handle, target, onTap)
+    local start, origin, moved
+    connect(handle.InputBegan, function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            start, origin, moved = i.Position, target.Position, false
+            local c
+            c = i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then
+                    c:Disconnect()
+                    start = nil
+                    if not moved and onTap then onTap() end
+                end
+            end)
+        end
+    end)
+    connect(UserInput.InputChanged, function(i)
+        if start and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - start
+            if d.Magnitude > 6 then moved = true end
+            local s = UI.scale.Scale
+            target.Position = UDim2.new(origin.X.Scale, origin.X.Offset + d.X / s,
+                origin.Y.Scale, origin.Y.Offset + d.Y / s)
+        end
+    end)
+end
+
+function UI.toast(text, bad)
+    if not UI.toasts then return end
+    local t = UI.label(UI.toasts, text, { align = Enum.TextXAlignment.Center, size = 12,
+        font = Enum.Font.GothamSemibold, color = bad and UI.C.red or UI.C.text })
+    t.BackgroundTransparency, t.BackgroundColor3 = 0.06, Color3.fromRGB(20, 20, 22)
+    UI.round(t, 12) UI.rim(t) UI.pad(t, 9)
+    task.delay(4, function() t:Destroy() end)
+end
+
+-- Small round icon-style button used in title bars.
+function UI.iconButton(parent, glyph, fn)
+    local b = UI.make("TextButton", { Text = glyph, Font = Enum.Font.GothamMedium, TextSize = 20,
+        TextColor3 = UI.C.text, TextTransparency = 0.35, AutoButtonColor = false, BorderSizePixel = 0,
+        BackgroundColor3 = WHITE, BackgroundTransparency = 1, Size = UDim2.fromOffset(28, 28) }, parent)
+    UI.round(b, 14)
+    connect(b.MouseEnter, function() b.BackgroundTransparency = 0.92 end)
+    connect(b.MouseLeave, function() b.BackgroundTransparency = 1 end)
+    connect(b.Activated, fn)
+    return b
+end
+
+-- Modals are stacked: the newest one is on top, closing it reveals the one beneath.
+function UI.modal(title, build)
+    local shade = UI.make("TextButton", { Text = "", AutoButtonColor = false, Modal = true, BorderSizePixel = 0,
+        BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45,
+        Size = UDim2.fromScale(1, 1), ZIndex = 1 }, UI.modals)
+    local box = UI.make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(360, 320), Active = true }, shade)
+    UI.glass(box, 24)
+    local head = UI.label(box, title, { font = Enum.Font.GothamBold, size = 14, dim = UDim2.new(1, -70, 0, 40) })
+    head.AutomaticSize, head.Position = Enum.AutomaticSize.None, UDim2.fromOffset(18, 0)
+    head.TextWrapped, head.TextTruncate = false, Enum.TextTruncate.AtEnd
+    local function close() shade:Destroy() end
+    local x = UI.iconButton(box, "×", close)
+    x.Position = UDim2.new(1, -42, 0, 6)
+    local body = UI.scroll(box, UDim2.new(1, -24, 1, -56), UDim2.fromOffset(12, 46))
+    build(body, close)
+    return close, shade
+end
+
+function UI.confirm(title, text, yes, fn, noFn)
+    UI.modal(title, function(body, close)
+        UI.label(body, text)
+        UI.row(body, {
+            { yes, function() close() fn() end, UI.C.green },
+            { noFn and "Decline" or "Cancel", function() close() if noFn then noFn() end end, UI.C.red },
+        })
+    end)
+end
+
+function UI.dropdown(title, options) -- options: { {label, fn, color}, ... }
+    UI.modal(title, function(body, close)
+        if #options == 0 then UI.label(body, "Nothing available.", { color = UI.C.dim }) end
+        for _, o in ipairs(options) do
+            UI.button(body, o[1], function() close() o[2]() end, o[3])
+        end
+    end)
+end
+
+UI.SWATCHES = { "64FF64", "FF6464", "5AB4FF", "FFD25A", "C07CFF", "FF8C42", "4DE8D0", "F5F5F5" }
+function UI.colorPicker(parent, current, onPick)
+    local row = UI.make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 28),
+        LayoutOrder = UI.order() }, parent)
+    UI.list(row, 5, true)
+    local box
+    for _, hex in ipairs(UI.SWATCHES) do
+        local b = UI.button(row, "", function() box.Text = hex end, nil, UDim2.new(0.125, -5, 1, 0), 9)
+        local body = b:FindFirstChild("Body")
+        if body then body.Enabled = false end
+        b.BackgroundColor3 = Util.hex(hex)
+    end
+    box = UI.input(parent, "Hex colour, e.g. F5F5F5", current)
+    local function apply()
+        local h = box.Text:gsub("#", ""):upper()
+        if h:match("^%x%x%x%x%x%x$") then box.TextColor3 = Util.hex(h) onPick(h) end
+    end
+    connect(box:GetPropertyChangedSignal("Text"), apply)
+    apply()
+end
+
+function UI.settings()
+    UI.modal("Settings", function(body, close)
+        UI.title(body, "Theme")
+        local btns = {}
+        local function refresh()
+            for n, b in pairs(btns) do b.Text = (n == State.theme and "•  " or "     ") .. n end
+        end
+        for _, name in ipairs(UI.THEME_ORDER) do
+            local b = UI.button(body, "", function() UI.setTheme(name) refresh() end)
+            b.TextXAlignment = Enum.TextXAlignment.Left
+            UI.make("UIPadding", { PaddingLeft = UDim.new(0, 14) }, b)
+            local sw = UI.make("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0),
+                Size = UDim2.fromOffset(64, 16), BackgroundColor3 = WHITE, BorderSizePixel = 0, Active = false }, b)
+            UI.round(sw, 8)
+            UI.make("UIGradient", { Color = UI.THEMES[name].seq }, sw)
+            btns[name] = b
+        end
+        refresh()
+        local anim
+        anim = UI.button(body, "", function()
+            State.anim = not State.anim
+            anim.Text = "Moving gradient: " .. (State.anim and "ON" or "OFF (saves battery)")
+            UI.saveTheme()
+        end)
+        anim.Text = "Moving gradient: " .. (State.anim and "ON" or "OFF (saves battery)")
+        UI.button(body, "Done", close, UI.C.go)
+    end)
+end
+
+function UI.build()
+    UI.loadTheme()
+    local gui = UI.make("ScreenGui", { Name = "FYTHub", ResetOnSpawn = false, DisplayOrder = 999,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
+    local ok = pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+    if not ok or not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+    UI.gui = gui
+    local root = UI.make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1) }, gui)
+    UI.scale = UI.make("UIScale", {}, root)
+    local function fit()
+        local v = gui.AbsoluteSize
+        if v.X < 10 then return end
+        local s = math.clamp(math.min(v.X / 520, v.Y / 420), 0.6, 1.1)
+        UI.scale.Scale = s
+        root.Size = UDim2.fromScale(1 / s, 1 / s)
+    end
+    connect(gui:GetPropertyChangedSignal("AbsoluteSize"), fit)
+    fit()
+
+    -- main window (glass panel)
+    local main = UI.make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.52),
+        Size = UDim2.fromOffset(500, 380), Active = true }, root)
+    UI.glass(main, 28)
+    UI.main = main
+
+    local bar = UI.make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 48), Active = true }, main)
+    UI.drag(bar, main)
+    UI.header = UI.label(bar, "FYT Hub", { font = Enum.Font.GothamBold, size = 16, dim = UDim2.new(1, -140, 1, 0) })
+    UI.header.TextStrokeTransparency = 0.75
+    UI.header.AutomaticSize, UI.header.Position = Enum.AutomaticSize.None, UDim2.fromOffset(18, 0)
+    UI.header.TextWrapped, UI.header.TextTruncate = false, Enum.TextTruncate.AtEnd
+    local hide = UI.iconButton(bar, "–", function() main.Visible = false end)
+    hide.Position = UDim2.new(1, -42, 0.5, -14)
+    local themeBtn = UI.button(bar, "Theme", UI.settings, nil, UDim2.fromOffset(64, 26), 13)
+    themeBtn.Position = UDim2.new(1, -114, 0.5, -13)
+
+    -- tab pills: the selected one is a white pill with dark ink
+    local tabs = UI.make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, -28, 0, 32),
+        Position = UDim2.fromOffset(14, 48) }, main)
+    UI.list(tabs, 6, true)
+    UI.tabButtons = {}
+    for _, name in ipairs({ "My Clan", "Clans", "Active FYTs", "Leaderboard" }) do
+        UI.tabButtons[name] = UI.button(tabs, name, function()
+            State.tab = name
+            UI.page.CanvasPosition = Vector2.new()
+            Tabs.render()
+        end, nil, UDim2.new(0.25, -5, 1, 0), 16)
+    end
+    UI.page = UI.scroll(main, UDim2.new(1, -28, 1, -130), UDim2.fromOffset(14, 90))
+    UI.footer = UI.label(main, "", { size = 11, color = UI.C.dim, dim = UDim2.new(1, -36, 0, 18) })
+    UI.footer.AutomaticSize = Enum.AutomaticSize.None
+    UI.footer.TextTruncate, UI.footer.TextWrapped = Enum.TextTruncate.AtEnd, true
+    UI.footer.Size, UI.footer.Position = UDim2.new(1, -36, 0, 28), UDim2.new(0, 18, 1, -34)
+
+    -- round launcher (glass FAB)
+    local toggle = UI.make("Frame", { Size = UDim2.fromOffset(46, 46), Position = UDim2.new(0, 10, 0.35, 0) }, root)
+    UI.glass(toggle, 23)
+    local tlabel = UI.make("TextButton", { Text = "FYT", Font = Enum.Font.GothamBold, TextSize = 13,
+        TextColor3 = UI.C.text, AutoButtonColor = false, BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1), ZIndex = 3 }, toggle)
+    UI.drag(tlabel, toggle, function() main.Visible = not main.Visible end)
+
+    -- live FYT island (top centre)
+    local hud = UI.make("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 6),
+        Size = UDim2.fromOffset(330, 0), AutomaticSize = Enum.AutomaticSize.Y, Visible = false, Active = true }, root)
+    UI.glass(hud, 20, { shine = false })
+    UI.pad(hud, 10) UI.list(hud, 5)
+    UI.hud = hud
+    UI.hudText = UI.label(hud, "", { size = 12, align = Enum.TextXAlignment.Center })
+    UI.hudButton = UI.button(hud, "Compromise / Draw / Concede", function()
+        local id = Fyt.mine()
+        if id then Tabs.diplomacy(id) end
+    end, UI.C.amber, UDim2.new(1, 0, 0, 28))
+    UI.drag(UI.hudText, hud)
+    UI.hudText.Active = true
+
+    UI.modals = UI.make("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 20 }, root)
+    UI.toasts = UI.make("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 1),
+        Position = UDim2.new(0.5, 0, 1, -12), Size = UDim2.fromOffset(330, 200), ZIndex = 30 }, root)
+    UI.list(UI.toasts, 4).VerticalAlignment = Enum.VerticalAlignment.Bottom
+
+    -- looping gradient sweep (~30 fps is plenty and easy on phones)
+    local acc = 0
+    connect(RunService.Heartbeat, function(dt)
+        acc = acc + dt
+        if acc < 1 / 30 then return end
+        acc = 0
+        if not State.anim or (not UI.main.Visible and not UI.hud.Visible) then return end
+        local th = UI.theme
+        if th.speed ~= 0 then
+            local angle = (os.clock() * th.speed) % 360
+            for i = #UI.themed, 1, -1 do
+                local g = UI.themed[i]
+                if g.Parent then g.Rotation = angle else table.remove(UI.themed, i) end
+            end
+        end
+        local bangle = 20 + (os.clock() * 24) % 360
+        for i = #UI.bannerGrads, 1, -1 do
+            local g = UI.bannerGrads[i]
+            if g.Parent then g.Rotation = bangle else table.remove(UI.bannerGrads, i) end
+        end
+    end)
+end
+
+---------------------------------------------------------------- TABS
+function Tabs.diplomacy(id)
+    local opts = {}
+    for _, kind in ipairs({ "Compromise", "Draw", "Concede" }) do
+        table.insert(opts, { "Propose " .. kind, function()
+            UI.confirm(kind, "Send a " .. kind .. " proposal? (or cast your vote for it)", "Send",
+                function() Fyt.propose(id, kind) end)
+        end, kind == "Concede" and UI.C.red or UI.C.amber })
+    end
+    UI.dropdown("Diplomacy", opts)
+end
+
+function Tabs.fighters(parent, f, clanId)
+    for uid, r in pairs(f.roster) do
+        if r.c == clanId then
+            local d = f.fighters and f.fighters[uid]
+            local text, color = Fyt.status(d and d.last or math.min(f.segmentStart or 0, Util.now() - 61))
+            if not Util.present(uid) then text, color = "● AFK / Dropped (not here)", UI.C.red end
+            UI.label(parent, string.format("%s  •  %d msgs  •  %s", r.n, d and d.n or 0, text),
+                { color = color, size = 12 })
+        end
+    end
+end
+
+function Tabs.memberMenu(uid)
+    local c = Clan.mine()
+    local m = c and c.members[uid]
+    if not m or uid == ME or Clan.isFounder(c, uid) then return end
+    local opts = {}
+    if Clan.can("CanAssignRoles") then
+        table.insert(opts, { "Assign role...", function()
+            local roles = { { "Member", function() Clan.assign(uid, "member") end } }
+            for rid, r in pairs(c.roles or {}) do
+                table.insert(roles, { r.name, function() Clan.assign(uid, rid) end, Util.hex(r.color) })
+            end
+            UI.dropdown("Role for " .. m.name, roles)
+        end })
+    end
+    if Clan.can("CanKick") then
+        table.insert(opts, { "Kick", function()
+            UI.confirm("Kick member", "Kick " .. m.name .. "?", "Kick", function() Clan.kick(uid) end)
+        end, UI.C.red })
+    end
+    if Clan.isFounder(c) then
+        table.insert(opts, { "Transfer Foundership", function()
+            UI.confirm("Transfer Foundership", "Make " .. m.name .. " the Founder? You lose Founder powers and cannot undo this yourself.",
+                "Transfer", function() Clan.transfer(uid) end)
+        end, UI.C.amber })
+    end
+    UI.dropdown(m.name, opts)
+end
+
+function Tabs.roleEditor(roleId)
+    local c = Clan.mine()
+    local old = roleId and c.roles[roleId]
+    local draft = { name = old and old.name or "", color = old and old.color or "5AB4FF",
+        order = old and old.order or 10, perms = {} }
+    for _, p in ipairs(Clan.PERMS) do draft.perms[p] = old and old.perms and old.perms[p] == true or false end
+    UI.modal(old and "Edit role" or "New role", function(body, close)
+        UI.input(body, "Role name (Warlord, Night Watch...)", draft.name, function(v) draft.name = v end)
+        UI.colorPicker(body, draft.color, function(v) draft.color = v end)
+        UI.label(body, "Rank level (higher outranks)", { color = UI.C.dim, size = 11 })
+        UI.input(body, "1-999", tostring(draft.order), function(v)
+            draft.order = math.max(1, math.min(999, math.floor(tonumber(v) or 1)))
+        end)
+        for _, p in ipairs(Clan.PERMS) do
+            local function text() return (draft.perms[p] and "[ON]  " or "[off] ") .. p end
+            UI.button(body, text(), function(b)
+                draft.perms[p] = not draft.perms[p]
+                b.Text = text()
+            end)
+        end
+        UI.button(body, "Save role", function() close() Clan.saveRole(roleId, draft) end, UI.C.green)
+        if old then
+            UI.button(body, "Delete role", function() close() Clan.deleteRole(roleId) end, UI.C.red)
+        end
+    end)
+end
+
+function Tabs.roster(parent, clanId, c, manage)
+    local groups = {}
+    for uid, m in pairs(c.members or {}) do
+        local r = Clan.role(c, uid)
+        groups[r.name] = groups[r.name] or { role = r, list = {} }
+        table.insert(groups[r.name].list, { uid = uid, name = m.name })
+    end
+    local ordered = Util.sorted(groups, function(a, b) return (a.v.role.order or 0) > (b.v.role.order or 0) end)
+    local _, f = Fyt.ofClan(clanId)
+    for _, g in ipairs(ordered) do
+        UI.label(parent, g.id:upper() .. "  •  " .. #g.v.list, { font = Enum.Font.GothamBold, size = 11, color = Util.hex(g.v.role.color) })
+        table.sort(g.v.list, function(a, b) return a.name < b.name end)
+        for _, m in ipairs(g.v.list) do
+            local live = (f and f.fighters and f.fighters[m.uid]) or Fyt.counts[m.uid]
+            local dot, color = "○ offline / elsewhere", UI.C.dim
+            if live and Util.now() - (live.last or 0) <= CONFIG.SPAM_WINDOW then dot, color = "● spamming", UI.C.green
+            elseif Util.present(m.uid) then dot, color = "● in server", UI.C.text end
+            local line = m.name .. "   " .. dot
+            if manage and m.uid ~= ME then
+                local b = UI.button(parent, line, function() Tabs.memberMenu(m.uid) end, nil, UDim2.new(1, 0, 0, 28))
+                b.TextColor3 = color
+            else
+                UI.label(parent, line, { color = color })
+            end
+        end
+    end
+end
+
+-- Discord-style profile: banner, overlapping round avatar with status dot, badge tray, name, details.
+function Tabs.profileCard(parent, id, c, s, extra)
+    local BG, PANEL = Color3.fromRGB(35, 36, 40), Color3.fromRGB(17, 18, 20)
+    local BANNER, AVATAR = 108, 72
+    local function box(p, color, radius, props)
+        props = props or {}
+        props.BackgroundColor3, props.BorderSizePixel = color, 0
+        local f = UI.make("Frame", props, p)
+        UI.round(f, radius)
+        return f
+    end
+    local function autoBox(p, color, radius, pad, gap)
+        local f = box(p, color, radius, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            LayoutOrder = UI.order() })
+        UI.pad(f, pad) UI.list(f, gap)
+        return f
+    end
+    local card = autoBox(parent, BG, 16, 0, 0)
+    local top = UI.make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, BANNER + 42),
+        LayoutOrder = UI.order() }, card)
+    local bn = Clan.bannerFor(id, c)
+    UI.banner(top, bn, "", nil, BANNER)
+
+    -- avatar: clan tag in the clan colour, ringed in the card colour
+    local ring = box(top, BG, AVATAR, { Position = UDim2.fromOffset(12, BANNER - AVATAR / 2 - 4),
+        Size = UDim2.fromOffset(AVATAR + 8, AVATAR + 8), ZIndex = 3 })
+    local face = box(ring, PANEL, AVATAR, { Position = UDim2.fromOffset(4, 4), Size = UDim2.fromOffset(AVATAR, AVATAR) })
+    UI.stroke(face, Util.hex(c.color), 0.2).Thickness = 2
+    UI.make("TextLabel", { BackgroundTransparency = 1, Text = c.tag, TextColor3 = Util.hex(c.color),
+        Font = Enum.Font.GothamBlack, TextScaled = true, Position = UDim2.fromScale(0.12, 0.32),
+        Size = UDim2.fromScale(0.76, 0.36) }, face)
+    local online = false
+    for uid in pairs(c.members or {}) do if Util.present(uid) then online = true end end
+    local status = Fyt.ofClan(id) and UI.C.red or (online and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(128, 132, 142))
+    local dotRing = box(ring, BG, 12, { Position = UDim2.new(1, -24, 1, -24), Size = UDim2.fromOffset(22, 22), ZIndex = 4 })
+    box(dotRing, status, 8, { Position = UDim2.fromOffset(4, 4), Size = UDim2.fromOffset(14, 14) })
+
+    -- badge tray under the banner, on the right
+    local tray = box(top, PANEL, 8, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, BANNER + 8),
+        Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X })
+    UI.list(tray, 4, true).VerticalAlignment = Enum.VerticalAlignment.Center
+    UI.make("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, tray)
+    local age, days = Clan.age(c)
+    for _, d in ipairs({ { age.name, age.color }, { s.rank.label, s.rank.color } }) do
+        UI.make("TextLabel", { BackgroundTransparency = 1, Text = d[1], TextColor3 = Util.hex(d[2]),
+            Font = Enum.Font.GothamBold, TextSize = 11, Size = UDim2.fromOffset(0, 18),
+            AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = UI.order() }, tray)
+    end
+
+    local info = autoBox(card, BG, 16, 12, 8)
+    local who = autoBox(info, PANEL, 10, 12, 4)
+    UI.label(who, c.name, { font = Enum.Font.GothamBold, size = 19 })
+    UI.label(who, string.format("[%s]  •  %d members  •  %s", c.tag, Util.count(c.members), c.joinMode),
+        { size = 12, color = UI.C.sub })
+    box(who, Color3.fromRGB(46, 48, 54), 0, { Size = UDim2.new(1, 0, 0, 1), LayoutOrder = UI.order() })
+    local function section(title) UI.label(who, title, { font = Enum.Font.GothamBold, size = 11 }) end
+    section("ABOUT")
+    UI.label(who, Clan.progress(id), { size = 12, color = UI.C.sub })
+    if s.rank.nextAt then -- progress towards the next rank
+        local track = box(who, Color3.fromRGB(46, 48, 54), 3, { Size = UDim2.new(1, 0, 0, 6), LayoutOrder = UI.order() })
+        box(track, Util.hex(s.rank.color), 3, { Size = UDim2.fromScale(math.clamp(s.rp / s.rank.nextAt, 0.02, 1), 1) })
+    end
+    section("CLAN SINCE")
+    UI.label(who, os.date("%d %b %Y", math.floor(c.created or Util.now())) .. string.format("  •  %d days", math.floor(days)),
+        { size = 12, color = UI.C.sub })
+    section("BANNER")
+    UI.label(who, bn.name, { size = 12, color = UI.C.sub })
+    if extra then extra(who, section) end
+    return card
+end
+
+Tabs["My Clan"] = function(page)
+    for cid, inv in pairs(State.invites) do
+        local card = UI.card(page)
+        UI.label(card, "Invite: [" .. tostring(inv.tag) .. "] " .. tostring(inv.name) .. " from " .. tostring(inv.by))
+        UI.row(card, {
+            { "Join", function() Clan.join(cid) end, UI.C.green },
+            { "Dismiss", function() DB.del("invites/" .. ME .. "/" .. cid) App.refresh(true) end, UI.C.red },
+        })
+    end
+    local c, id = Clan.mine(), State.myClanId
+    if not c then
+        local card = UI.card(page)
+        UI.title(card, "You are not in a clan")
+        UI.label(card, "Open the Clans tab to create one or join one.", { color = UI.C.dim })
+        UI.button(card, "Go to Clans", function() State.tab = "Clans" Tabs.render() end, UI.C.green)
+        return
+    end
+    local s = State.stats[id]
+    Tabs.profileCard(page, id, c, s, function(who, section)
+        section("RECORD")
+        UI.label(who, string.format("Elo %d  •  %dW %dL %dD %dC  •  you: %s", s.elo, s.W, s.L, s.D, s.C,
+            Clan.role(c, ME).name), { size = 12, color = UI.C.sub })
+    end)
+    local nWar = War.count()
+    UI.row(page, {
+        { "Banners", function() Tabs.banners(id) end },
+        { nWar > 0 and ("War Room (" .. nWar .. ")") or "War Room", Tabs.warRoom, nWar > 0 and UI.C.amber or nil },
+    })
+    local fid, f = Fyt.mine()
+    if f then
+        local card = UI.card(page)
+        UI.title(card, f.status == "ACTIVE" and "LIVE FYT (line-up locked)" or "FYT PAUSED: migration", UI.C.red)
+        if not Fyt.onRoster(f, ME) then UI.label(card, "You joined after it started, so you do not count.", { color = UI.C.amber }) end
+        Tabs.fighters(card, f, id)
+        local buttons = {}
+        if Fyt.onRoster(f, ME) == id and f.status == "ACTIVE" then
+            table.insert(buttons, { "Diplomacy", function() Tabs.diplomacy(fid) end, UI.C.amber })
+        end
+        if Fyt.canResume(f) then table.insert(buttons, { "Resume here", function() Fyt.resume(fid) end, UI.C.green }) end
+        UI.row(card, buttons)
+    end
+    if Clan.can("CanStartFYT") then
+        UI.button(page, "Schedule a fight (pick a time)", War.chooseTarget, UI.C.amber)
+        UI.button(page, f and "Bring another clan into this FYT" or "Send FYT Challenge", function()
+            local opts = {}
+            for other, o in pairs(State.clans) do
+                local here = false
+                for uid in pairs(o.members or {}) do if Util.present(uid) then here = true end end
+                if other ~= id and here and not Fyt.ofClan(other) then
+                    table.insert(opts, { "[" .. o.tag .. "] " .. o.name, function() Fyt.challenge(other) end, Util.hex(o.color) })
+                end
+            end
+            UI.dropdown("Clans in this server", opts)
+        end, UI.C.red)
+    end
+    if Clan.can("CanInvite") then
+        UI.button(page, "Invite a player in this server", function()
+            local opts = {}
+            for _, p in ipairs(Players:GetPlayers()) do
+                local uid = tostring(p.UserId)
+                if p ~= LP and not Clan.of(uid) then
+                    table.insert(opts, { p.DisplayName .. " (@" .. p.Name .. ")", function() Clan.invite(uid, p.Name) end })
+                end
+            end
+            UI.dropdown("Invite player", opts)
+        end)
+        for uid, a in pairs(c.applications or {}) do
+            local card = UI.card(page)
+            UI.label(card, "Application: " .. a.name)
+            UI.row(card, {
+                { "Accept", function() Clan.review(uid, true) end, UI.C.green },
+                { "Reject", function() Clan.review(uid, false) end, UI.C.red },
+            })
+        end
+    end
+    local members = UI.card(page)
+    local manage = Clan.can("CanKick") or Clan.can("CanAssignRoles") or Clan.isFounder(c)
+    UI.title(members, "Hierarchy (" .. Util.count(c.members) .. ")" .. (manage and "  — tap to manage" or ""))
+    Tabs.roster(members, id, c, manage)
+    if Clan.isFounder(c) then
+        local rc = UI.card(page)
+        UI.title(rc, "Role Manager")
+        for rid, r in pairs(c.roles or {}) do
+            UI.button(rc, "Edit: " .. r.name, function() Tabs.roleEditor(rid) end, Util.hex(r.color))
+        end
+        UI.button(rc, "+ New role", function() Tabs.roleEditor(nil) end, UI.C.green)
+        UI.row(page, {
+            { "Edit name / tag", function()
+                local name, tag = c.name, c.tag
+                UI.modal("Edit clan", function(body, close)
+                    UI.input(body, "Name", name, function(v) name = v end)
+                    UI.input(body, "Tag", tag, function(v) tag = v end)
+                    UI.button(body, "Save", function() close() Clan.rename(name, tag) end, UI.C.green)
+                end)
+            end },
+            { "Disband", function()
+                UI.confirm("Disband clan", "Permanently disband " .. c.name .. "?", "Disband", Clan.disband)
+            end, UI.C.red },
+        })
+    else
+        UI.button(page, "Leave clan", function()
+            UI.confirm("Leave", "Leave " .. c.name .. "?", "Leave", Clan.leave)
+        end, UI.C.red)
+    end
+end
+
+Tabs["Clans"] = function(page)
+    if not State.myClanId then
+        local form, card = State.form, UI.card(page)
+        UI.title(card, "Create a clan")
+        UI.input(card, "Clan name (3-24)", form.name, function(v) form.name = v end)
+        UI.input(card, "Tag (2-5)", form.tag, function(v) form.tag = v end)
+        UI.colorPicker(card, form.color, function(v) form.color = v end)
+        UI.button(card, "Join mode: " .. form.mode, function(b)
+            local nextMode = { Open = "Invite-Only", ["Invite-Only"] = "Application", Application = "Open" }
+            form.mode = nextMode[form.mode]
+            b.Text = "Join mode: " .. form.mode
+        end)
+        UI.button(card, "Create clan", function() Clan.create(form.name, form.tag, form.color, form.mode) end, UI.C.green)
+    end
+    for _, e in ipairs(Util.sorted(State.clans, function(a, b) return a.v.name:lower() < b.v.name:lower() end)) do
+        local c, card = e.v, UI.card(page)
+        local bn = Clan.bannerFor(e.id, c)
+        UI.banner(card, bn, bn.name, nil, 56)
+        UI.title(card, "[" .. c.tag .. "] " .. c.name, Util.hex(c.color))
+        UI.label(card, Clan.tagline(e.id, c), { size = 13 }).RichText = true
+        UI.label(card, Util.count(c.members) .. " members  •  " .. c.joinMode, { color = UI.C.dim })
+        local buttons = { { "Profile", function() Tabs.profile(e.id) end } }
+        if not State.myClanId then
+            local text = (State.invites[e.id] or c.joinMode == "Open") and "Join"
+                or (c.joinMode == "Application" and "Apply" or "Invite only")
+            table.insert(buttons, { text, function() Clan.join(e.id) end, UI.C.green })
+        end
+        UI.row(card, buttons)
+    end
+end
+
+function Tabs.hop(f)
+    if DB.mock then return UI.toast("Offline preview: teleport is disabled", true) end
+    State.hop = { place = f.placeId, job = f.jobId, tries = 0 }
+    local q = queue_on_teleport or (syn and syn.queue_on_teleport)
+    if q and CONFIG.SCRIPT_URL ~= "" then pcall(q, 'loadstring(game:HttpGet("' .. CONFIG.SCRIPT_URL .. '"))()') end
+    UI.toast("Joining FYT server...")
+    local ok = pcall(TeleportService.TeleportToPlaceInstance, TeleportService, f.placeId, f.jobId, LP)
+    if not ok then UI.toast("Teleport failed", true) end
+end
+
+Tabs["Active FYTs"] = function(page)
+    UI.button(page, "Auto-retry full servers: " .. (State.retryFull and "ON" or "OFF"), function()
+        State.retryFull = not State.retryFull
+        if not State.retryFull then State.hop = nil end
+        Tabs.render()
+    end)
+    if DB.mock then UI.button(page, "Preview: start a demo FYT", App.demoFyt, UI.C.amber) end
+    local fights = {}
+    for id, sf in pairs(State.sched) do if sf.status == "ACCEPTED" then table.insert(fights, { id = id, sf = sf }) end end
+    table.sort(fights, function(a, b) return a.sf.time < b.sf.time end)
+    if #fights > 0 then
+        UI.label(page, "SCHEDULED FIGHTS", { font = Enum.Font.GothamBold, size = 11, color = UI.C.amber })
+        for _, e in ipairs(fights) do War.card(page, e.id, e.sf) end
+    end
+    local hot = War.hot()
+    if #hot > 0 then
+        UI.label(page, "HOT SERVERS  -  several clans in one server", { font = Enum.Font.GothamBold, size = 11,
+            color = Color3.fromRGB(255, 160, 60) })
+        for _, h in ipairs(hot) do War.hotCard(page, h) end
+    end
+    if next(State.fyts) == nil then UI.label(page, "No ongoing FYTs.", { color = UI.C.dim }) end
+    if next(State.fyts) ~= nil then
+        UI.label(page, "LIVE FYTs", { font = Enum.Font.GothamBold, size = 11, color = UI.C.sub })
+    end
+    for _, e in ipairs(Util.sorted(State.fyts)) do
+        local id, f, card = e.id, e.v, UI.card(page)
+        if f.status == "ACTIVE" then UI.stroke(card, Color3.fromRGB(255, 140, 40), 0.1).Thickness = 2 end
+        local tags, active, totals = {}, {}, {}
+        for _, cid in ipairs(Fyt.standing(f)) do
+            local total, n = Fyt.clanTotals(f, cid)
+            table.insert(tags, "[" .. f.clans[cid].tag .. "]")
+            table.insert(active, n)
+            table.insert(totals, total)
+        end
+        UI.title(card, table.concat(tags, " vs "))
+        local paused = f.status ~= "ACTIVE"
+        local expired = paused and Util.now() - (f.pausedAt or 0) > CONFIG.MIGRATION_LIMIT
+        UI.label(card, expired and "● EXPIRED (draw pending)" or (paused and "● PAUSED_MIGRATION" or "● ACTIVE"),
+            { color = paused and UI.C.amber or UI.C.green, font = Enum.Font.GothamBold })
+        UI.label(card, string.format("Time %s  •  MPM %d\nSpammers %s  •  Messages %s", Util.duration(Fyt.elapsed(f)),
+            paused and 0 or (f.mpm or 0), table.concat(active, " vs "), table.concat(totals, " vs ")),
+            { font = Enum.Font.GothamMedium, size = 12 })
+        local buttons = {}
+        if not paused and f.jobId ~= JOB then
+            table.insert(buttons, { "Join FYT Server", function() Tabs.hop(f) end, UI.C.green })
+        elseif not paused then
+            UI.label(card, "You are in this server.", { color = UI.C.dim, size = 11 })
+        end
+        if Fyt.canResume(f) then table.insert(buttons, { "Resume here", function() Fyt.resume(id) end, UI.C.green }) end
+        UI.row(card, buttons)
+    end
+end
+
+function Tabs.banners(clanId)
+    local c = State.clans[clanId]
+    if not c then return end
+    local canEquip = clanId == State.myClanId and (Clan.isFounder(c) or Clan.can("CanAssignRoles"))
+    UI.modal("Banners", function(body, close)
+        local list, n = Clan.bannerStatus(clanId), 0
+        for _, e in ipairs(list) do if e.ok then n = n + 1 end end
+        local equipped = Clan.bannerFor(clanId, c)
+        UI.label(body, n .. " of " .. #list .. " unlocked  •  earn them with wins and clan FYT hours",
+            { size = 12, color = UI.C.sub })
+        for _, e in ipairs(list) do
+            local b, req = e.b, {}
+            if b.wins > 0 then table.insert(req, string.format("%d/%d wins", math.min(e.wins, b.wins), b.wins)) end
+            if b.hours > 0 then table.insert(req, string.format("%.1f/%d h FYT", math.min(e.hrs, b.hours), b.hours)) end
+            local sub = e.ok and (b == equipped and "Equipped" or "Unlocked") or ("Locked: " .. (#req > 0 and table.concat(req, "  •  ") or "-"))
+            UI.banner(body, b, b.name, sub, 56, not e.ok)
+            if canEquip and e.ok and b ~= equipped then
+                UI.button(body, "Equip " .. b.name, function()
+                    close() Clan.setBanner(b.id) Tabs.banners(clanId)
+                end, nil, UDim2.new(1, 0, 0, 28))
+            end
+        end
+    end)
+end
+
+function Tabs.profile(clanId)
+    local c, s = State.clans[clanId], State.stats[clanId]
+    if not c or not s then return end
+    local _, shade = UI.modal("Clan profile", function(body, close)
+        Tabs.profileCard(body, clanId, c, s, function(who, section)
+            local games = s.W + s.L + s.D + s.C
+            local rate = games > 0 and math.floor(s.W / games * 100 + 0.5) or 0
+            section("STATS")
+            UI.label(who, string.format("Elo %d   •   Win rate %d%%   •   %d fights\nWins %d   Losses %d   Draws %d   Compromises %d\nFYT spam %d   •   Longest FYT %s",
+                s.elo, rate, games, s.W, s.L, s.D, s.C, s.spam, Util.duration(s.longest)), { size = 12, color = UI.C.sub })
+        end)
+        local unlocked = 0
+        for _, e in ipairs(Clan.bannerStatus(clanId)) do if e.ok then unlocked = unlocked + 1 end end
+        local buttons = { { "Banners (" .. unlocked .. "/" .. #Clan.BANNERS .. ")", function() Tabs.banners(clanId) end } }
+        if State.myClanId and State.myClanId ~= clanId and Clan.can("CanStartFYT") then
+            table.insert(buttons, { "Schedule a fight", function() close() War.openChallenge(clanId) end, UI.C.red })
+        end
+        UI.row(body, buttons)
+        local r = UI.card(body)
+        UI.title(r, "Hierarchy (" .. Util.count(c.members) .. ")")
+        Tabs.roster(r, clanId, c, false)
+        local m = UI.card(body)
+        UI.title(m, "Top FYT MVPs")
+        local top = Util.sorted(s.mvps, function(a, b)
+            if a.v.times ~= b.v.times then return a.v.times > b.v.times end
+            return a.v.best > b.v.best
+        end)
+        if #top == 0 then UI.label(m, "None yet.", { color = UI.C.dim }) end
+        for i = 1, math.min(5, #top) do
+            UI.label(m, string.format("%d. %s  —  %dx MVP, best %d", i, top[i].v.name, top[i].v.times, top[i].v.best))
+        end
+    end)
+    local frame = shade:FindFirstChildOfClass("Frame")
+    if frame then frame.Size = UDim2.fromOffset(360, 400) end -- taller, like a profile popout
+end
+
+Tabs["Leaderboard"] = function(page)
+    local sorts = { { "W", "WINs" }, { "members", "MEMBERs" }, { "age", "AGEs" } }
+    local buttons = {}
+    for _, d in ipairs(sorts) do
+        table.insert(buttons, { d[2], function() State.sort = d[1] Tabs.render() end,
+            State.sort == d[1] and UI.C.green or nil })
+    end
+    UI.row(page, buttons)
+    local function score(e) -- higher ranks first
+        if State.sort == "members" then return Util.count(e.v.members) end
+        if State.sort == "age" then return -(e.v.created or Util.now()) end -- oldest clan first
+        return State.stats[e.id].W
+    end
+    local rows = Util.sorted(State.clans, function(a, b)
+        local x, y = score(a), score(b)
+        if x ~= y then return x > y end
+        return a.v.name < b.v.name
+    end)
+    for i, e in ipairs(rows) do
+        local age, days = Clan.age(e.v)
+        local value
+        if State.sort == "members" then value = Util.count(e.v.members) .. " members"
+        elseif State.sort == "age" then value = math.floor(days) .. " days"
+        else value = State.stats[e.id].W .. (State.stats[e.id].W == 1 and " win" or " wins") end
+        local b = UI.button(page, string.format("#%d  [%s] %s  •  %s   —   %s", i, e.v.tag, e.v.name, age.name, value),
+            function() Tabs.profile(e.id) end, nil, UDim2.new(1, 0, 0, 36))
+        b.TextColor3 = Util.hex(e.v.color)
+    end
+    if #rows == 0 then UI.label(page, "No clans yet.", { color = UI.C.dim }) end
+end
+
+function Tabs.render()
+    if not UI.page then return end
+    State.dirty, State.lastRender = false, os.clock()
+    local scroll = UI.page.CanvasPosition
+    for _, ch in ipairs(UI.page:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    for name, b in pairs(UI.tabButtons) do UI.skin(b, name == State.tab and "primary" or "soft", UI.C.sub) end
+    Clan.computeStats()
+    if DB.mock then -- offline banner on every tab: shows the real reason and a retry button
+        local card = UI.card(UI.page)
+        UI.title(card, "Offline preview - changes are NOT saved online", UI.C.amber)
+        UI.label(card, tostring(State.status), { size = 12, color = UI.C.sub })
+        UI.button(card, "Retry connection", function()
+            local ok = App.connectDB()
+            if ok then App.refresh(true) UI.toast("Connected to database") end
+            Tabs.render()
+        end, UI.C.go)
+    end
+    local ok, err = pcall(Tabs[State.tab], UI.page)
+    if not ok then warn("[FYTHub] render: " .. tostring(err)) end
+    UI.page.CanvasPosition = scroll
+end
+
+function Tabs.hud()
+    local id, f = Fyt.mine()
+    UI.hud.Visible = f ~= nil
+    if not f then return end
+    local lines = { (f.status == "ACTIVE" and "LIVE FYT  " or "PAUSED  ") .. Util.duration(Fyt.elapsed(f)) }
+    for _, cid in ipairs(Fyt.standing(f)) do
+        local total, n = Fyt.clanTotals(f, cid)
+        local line = string.format("[%s] %d msgs | %d active", f.clans[cid].tag, total, n)
+        local g = f.grace and f.grace[cid]
+        if g then line = line .. " | GRACE " .. Util.clock(g - Util.now()) end
+        table.insert(lines, line)
+    end
+    local m = Fyt.mvp(f)
+    table.insert(lines, "MVP: " .. (m and (m.name .. " (" .. m.n .. ")") or "—"))
+    local p = f.proposal
+    if p and p.expires > Util.now() then
+        table.insert(lines, p.kind .. " offered by [" .. f.clans[p.from].tag .. "] " .. Util.clock(p.expires - Util.now()))
+    end
+    UI.hudText.Text = table.concat(lines, "\n")
+    UI.hudText.TextColor3 = (f.grace and next(f.grace)) and UI.C.red or UI.C.text
+    UI.hudButton.Visible = f.status == "ACTIVE" and Fyt.onRoster(f, ME) == State.myClanId
+end
+
+---------------------------------------------------------------- SYNC
+function App.refresh(full)
+    local ok, fyts = DB.get("active_fyts")
+    if ok then State.fyts = fyts or {} end
+    if full then
+        local a, clans = DB.get("clans")
+        if a then State.clans = clans or {} end
+        local g, sched = DB.get("scheduled_fights")
+        if g then State.sched = sched or {} end
+        local h, pres = DB.get("presence")
+        if h then State.presence = pres or {} end
+        local b, hist = DB.get("fyt_history")
+        if b then State.history = hist or {} end
+        local c, player = DB.get("players/" .. ME)
+        if c then State.player = player or {} end
+        if a and c then
+            local saved = State.player.clanId
+            local mine = saved and State.clans[saved] and State.clans[saved].members
+                and State.clans[saved].members[ME] and saved or Clan.of(ME)
+            State.myClanId = mine
+            if mine ~= saved and not State.readOnly then -- reconcile joins approved / kicks by others
+                if mine then DB.patch("players/" .. ME, { clanId = mine })
+                else DB.del("players/" .. ME .. "/clanId") end
+            end
+        end
+    end
+    local d, inv = DB.get("invites/" .. ME)
+    if d then State.invites = inv or {} end
+    if State.myClanId then
+        local e, ch = DB.get("challenges/" .. State.myClanId)
+        if e then State.challenges = ch or {} end
+    else
+        State.challenges = {}
+    end
+    Clan.computeStats()
+    local sig = HttpService:JSONEncode({ State.clans, State.fyts, State.history, State.invites, State.myClanId or "", State.sched, War.hotSig() })
+    if sig ~= State.sig then State.sig, State.dirty = sig, true end
+end
+
+function App.popups()
+    for key, ch in pairs(State.challenges) do
+        if Util.now() - (ch.t or 0) > CONFIG.PROPOSAL_TTL then
+            if Clan.can("CanStartFYT") then DB.del("challenges/" .. State.myClanId .. "/" .. key) end
+        elseif Clan.can("CanStartFYT") and ch.job == JOB and not State.seen[key .. ch.t] then
+            State.seen[key .. ch.t] = true
+            UI.confirm(ch.auto and "Clash detected!" or "FYT Challenge",
+                "[" .. ch.tag .. "] " .. ch.name .. " (" .. ch.by .. ") challenges your clan to a FYT.", "Accept",
+                function() Fyt.accept(key, ch) end,
+                function() DB.del("challenges/" .. State.myClanId .. "/" .. key) end)
+        end
+    end
+    local id, f = Fyt.mine()
+    if not f then return end
+    if Fyt.canResume(f) and not State.seen["resume" .. id .. (f.pausedAt or 0)] then
+        State.seen["resume" .. id .. (f.pausedAt or 0)] = true
+        UI.confirm("Resume FYT?", "Both sides are here. Resume at " .. Util.duration(Fyt.elapsed(f)) .. " in this server?",
+            "Resume", function() Fyt.resume(id) end)
+    end
+    local p = f.proposal
+    local mine = State.myClanId
+    if p and p.from ~= mine and p.expires > Util.now() and Fyt.onRoster(f, ME) == mine
+        and not (p.accepted and p.accepted[mine]) and not State.seen[p.id] then
+        local voter = not Fyt.leaderHere(mine) and Fyt.activeFighters(f, mine)[ME]
+        if Clan.can("CanProposeCompromise") or voter then
+            State.seen[p.id] = true
+            UI.confirm(p.kind .. " offer", "[" .. f.clans[p.from].tag .. "] proposes: " .. p.kind
+                .. (voter and "\nNo leader online: your answer is a vote (60% needed)." or "")
+                .. "\nExpires in " .. Util.clock(p.expires - Util.now()), "Accept",
+                function() Fyt.respond(id, p.id, true) end, function() Fyt.respond(id, p.id, false) end)
+        end
+    elseif p and p.expires <= Util.now() and Fyt.isKeeper(f) then
+        DB.del("active_fyts/" .. id .. "/proposal")
+    end
+end
+
+function App.loop(interval, fn)
+    task.spawn(function()
+        while App.alive do
+            local ok, err = pcall(fn)
+            if not ok then warn("[FYTHub] " .. tostring(err)) end
+            task.wait(interval)
+        end
+    end)
+end
+
+---------------------------------------------------------------- OFFLINE PREVIEW DATA
+function App.demoPresence()
+    local now = math.floor(Util.now())
+    for uid, d in pairs({ ["900001"] = { "Vex", "demoA" }, ["900002"] = { "Orin", "demoA" },
+        ["900003"] = { "Kade", "demoB" }, ["900004"] = { "Mira", "demoB" } }) do
+        DB.mockSet("presence/" .. uid, { job = "demojob", place = game.PlaceId, clan = d[2], name = d[1], t = now })
+    end
+end
+
+function App.seed()
+    local now = Util.now()
+    local function clan(name, tag, color, mode, ids)
+        local members = {}
+        for _, d in ipairs(ids) do members[d[1]] = { name = d[2], uid = "demo", role = d[3] or "member" } end
+        return { name = name, tag = tag, color = color, joinMode = mode, founderId = ids[1][1], founderUid = "demo",
+            members = members, roles = { war = { name = "Warlord", color = "FF8C42", order = 50,
+                perms = { CanStartFYT = true, CanProposeCompromise = true } } } }
+    end
+    local DAY = 86400
+    DB.tree = {
+        clans = {
+            demoA = clan("Night Watch", "NW", "5AB4FF", "Open", { { "900001", "Vex" }, { "900002", "Orin", "war" } }),
+            demoB = clan("Crimson Order", "CRIM", "FF6464", "Application", { { "900003", "Kade" }, { "900004", "Mira" } }),
+        },
+        fyt_history = { old1 = { duration = 93600, endedAt = now - 86400, reason = "Dropped",
+            mvp = { userId = "900001", name = "Vex", n = 2140, clanId = "demoA" },
+            clans = { demoA = { name = "Night Watch", tag = "NW", spam = 5230, result = "W" },
+                demoB = { name = "Crimson Order", tag = "CRIM", spam = 4012, result = "L" } } } },
+        players = { [ME] = { ownerUid = "mock", name = LP.Name, spam = 0 } },
+    }
+    DB.tree.scheduled_fights = { demoW = { from = "demoA", to = "demoB", fromName = "Night Watch", fromTag = "NW",
+        toName = "Crimson Order", toTag = "CRIM", time = math.floor(now + 5400), origTime = math.floor(now + 5400),
+        status = "ACCEPTED", waiting = "demoB", by = "Vex", placeId = game.PlaceId, jobId = "demojob", created = math.floor(now) } }
+    App.demoPresence()
+    DB.tree.clans.demoA.created = now - DAY * 200 -- shows as OG
+    DB.tree.clans.demoB.created = now - DAY * 5   -- shows as NEW GEN
+end
+
+function App.demoFyt()
+    if not State.myClanId then return UI.toast("Create or join a clan first", true) end
+    if Fyt.mine() then return UI.toast("Already in a FYT", true) end
+    local enemy = State.myClanId == "demoB" and "demoA" or "demoB"
+    if Fyt.ofClan(enemy) then return UI.toast("Demo clan is busy", true) end
+    for uid in pairs(State.clans[enemy].members) do State.bots[uid] = true end
+    local roster, now = {}, Util.now()
+    local clans = { [State.myClanId] = Fyt.snapshot(State.myClanId, roster), [enemy] = Fyt.snapshot(enemy, roster) }
+    DB.put("active_fyts/" .. Util.newId("f"), { clans = clans, roster = roster, placeId = game.PlaceId, jobId = JOB,
+        startTime = now, segmentStart = now, banked = 0, status = "ACTIVE", mpm = 0 })
+    App.refresh(true)
+end
+
+---------------------------------------------------------------- BOOT
+function App.destroy()
+    App.alive = false
+    for _, c in ipairs(App.conns) do pcall(function() c:Disconnect() end) end
+    if UI.gui then UI.gui:Destroy() end
+end
+ENV.FYTHub = App
+
+function App.connectDB()
+    UI.header.Text = "FYT Hub  •  Connecting..."
+    local why = "Firebase not configured"
+    DB.mock = true
+    if Auth.configured() then
+        local ok, err = Auth.signIn()
+        if ok then
+            DB.mock = false
+            local reg, note = DB.register()
+            if reg then
+                why = note
+                if not Auth.open() and not (writefile and readfile and isfile) then
+                    UI.toast("No file access: your identity will be lost on rejoin", true)
+                end
+            else
+                DB.mock, why = true, note
+            end
+        else
+            why = err
+        end
+    end
+    if DB.mock then
+        Auth.uid = "mock"
+        App.seed()
+        UI.header.Text = "FYT Hub  •  Offline preview"
+    else
+        UI.header.Text = "FYT Hub  •  Online"
+    end
+    State.status = why or (Auth.open() and "Connected (open database)" or "Connected (anonymous auth)")
+    if why then UI.toast(why, true) end
+    State.dirty = true
+    return not DB.mock
+end
+
+function App.start()
+    UI.build()
+    App.connectDB()
+
+    Chat.hook()
+    connect(TeleportService.TeleportInitFailed, function(player, result)
+        if player ~= LP or not State.hop then return end
+        local h = State.hop
+        if State.retryFull and result == Enum.TeleportResult.GameFull and h.tries < 60 then
+            h.tries = h.tries + 1
+            UI.toast("Server full, retry " .. h.tries .. " in 10s")
+            task.delay(10, function()
+                if App.alive and State.hop == h and State.retryFull then
+                    pcall(TeleportService.TeleportToPlaceInstance, TeleportService, h.place, h.job, LP)
+                end
+            end)
+        else
+            State.hop = nil
+            UI.toast("Could not join server", true)
+        end
+    end)
+
+    App.refresh(true)
+    Tabs.render()
+
+    local lastFull = os.clock()
+    App.loop(CONFIG.POLL, function()
+        local full = os.clock() - lastFull >= CONFIG.SLOW_POLL
+        if full then lastFull = os.clock() end
+        App.refresh(full)
+        Fyt.flushed = false
+        for id, f in pairs(State.fyts) do
+            if Fyt.onRoster(f, ME) and not State.readOnly then
+                Fyt.flush(id, f)
+                Fyt.referee(id, f)
+            end
+        end
+        -- not the keeper: discard, otherwise a later takeover would count these twice
+        if not Fyt.flushed then Fyt.pending = {} end
+        App.popups()
+        War.popups()
+        Chat.prune()
+        Chat.checkClash()
+    end)
+    App.loop(20, War.beat) -- presence: lets everyone see which servers have several clans in them
+    App.loop(CONFIG.HEARTBEAT, function()
+        for id, f in pairs(State.fyts) do Fyt.beat(id, f) end
+    end)
+    App.loop(20, function() -- personal lifetime message count
+        if Chat.mine > 0 and not State.readOnly then
+            local ok, rec = DB.get("players/" .. ME)
+            if ok and rec then
+                local add = math.min(Chat.mine, 2000)
+                if DB.patch("players/" .. ME, { spam = (rec.spam or 0) + add }) then Chat.mine = Chat.mine - add end
+            end
+        end
+    end)
+    App.loop(1, function()
+        Tabs.hud()
+        UI.footer.TextColor3 = DB.mock and UI.C.amber or UI.C.dim
+        UI.footer.Text = State.status .. "  |  your messages: " .. ((State.player.spam or 0) + Chat.mine)
+        local typing = UserInput:GetFocusedTextBox() ~= nil
+        local stale = os.clock() - (State.lastRender or 0) > 15
+        if UI.main.Visible and not typing and (State.dirty or (stale and State.tab ~= "Clans")) then Tabs.render() end
+    end)
+    App.loop(3, function() -- demo opponents "type" during an offline preview
+        if not DB.mock then return end
+        App.demoPresence()
+        for uid in pairs(State.bots) do
+            if math.random() < 0.7 then Chat.ingest(uid) end
+        end
+    end)
+end
+
+App.start()
